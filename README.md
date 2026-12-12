@@ -1,6 +1,6 @@
 # swift-app-kit
 
-Plumbing shared by a family of small iOS apps, so it's written and fixed once instead of copied into each app. It has one library so far.
+Plumbing shared by a family of small iOS apps, so it's written and fixed once instead of copied into each app. It has two libraries: `AutheliaKit` for signing in, and `CacheKit` for keeping the server's pictures on the phone.
 
 ## AutheliaKit
 
@@ -48,16 +48,37 @@ A Keychain item is found by its class, service, account and access group, and `T
 - The app and its extensions are separate processes sharing the stored tokens. Before refreshing, the session reads the store, and if another process has saved a newer pair, it uses that pair. If the server says the refresh token was already used (`invalid_grant`), it waits up to a second for the pair the other process is saving, and signs out only if none arrives.
 - If a refresh fails some other way, it waits before asking again (15 s, doubling, at most 10 minutes), and requests fail straight away meanwhile. After three refusals in a row (the server answered, but not with tokens) it signs out. Being offline, a 429 or a 502 to 504 only waits.
 
+## CacheKit
+
+`ImageCache` keeps the pictures an app's server sends (covers, photos, thumbnails) on disk, so screens draw them with no signal and widgets can read the same folder.
+
+- Keyed by the picture's path as the server's JSON gives it, query string included. A file is named by the path's SHA-256, so any path is a safe file name.
+- Fetched once through a closure the app passes in, which is normally its own API client: the request carries the token and goes through the client's 401 handling. Several asks for the same picture at once make one request, and a failed fetch keeps nothing.
+- When the folder grows past its budget (300 MB unless the app says otherwise), the least recently used pictures go first.
+
+```swift
+import CacheKit
+
+let images = ImageCache(directory: folder.appendingPathComponent("Images"), budgetBytes: 100_000_000) { path in
+    try await api.data(path)      // the app's client: bearer token, refresh once on a 401
+}
+let data = try await images.data(for: "/covers/12")          // from disk, or fetched and kept
+let offline = await images.cachedData(for: "/covers/12")     // disk only, or nil
+await images.removeAll()                                      // signing out
+```
+
+It doesn't cache the server's JSON. That stays in each app, because what an app needs from it differs too much: one keeps a SQLite database shared with its extensions and an outbox of changes made offline, another only the last copy of a few documents.
+
 ## Testing
 
 ```sh
 swift test                                   # macOS: everything but the Keychain tests
-xcodebuild test -scheme swift-app-kit -destination "platform=iOS Simulator,name=iPhone 17 Pro"
+xcodebuild test -scheme swift-app-kit-Package -destination "platform=iOS Simulator,name=iPhone 17 Pro"
 cd TestHost && xcodegen generate && xcodebuild test -project KeychainTestHost.xcodeproj \
   -scheme KeychainTestHost -destination "platform=iOS Simulator,name=iPhone 17 Pro"
 ```
 
-The tests are the apps' own, merged (the API-client ones run through a minimal client in `Stubs.swift`), plus a check that twenty requests for an expired token cause one refresh. `TokenStoreTests` is new: it pins the stored format and the Keychain behaviour above, including a real shared group.
+CacheKit's tests run with `swift test` and on the simulator. AutheliaKit's tests are the apps' own, merged (the API-client ones run through a minimal client in `Stubs.swift`), plus a check that twenty requests for an expired token cause one refresh. `TokenStoreTests` is new: it pins the stored format and the Keychain behaviour above, including a real shared group.
 
 The Keychain tests need a process that may use the Keychain. A package's test bundle on the simulator has no entitlements, and `swift test` on macOS would use the login keychain, which can stop to ask for a password. So they're skipped there, and say why. `TestHost` is a do-nothing app that hosts them on the simulator, entitled to a second, shared group so the shared-group path runs for real. CI runs all three, on GitHub-hosted macOS runners only.
 

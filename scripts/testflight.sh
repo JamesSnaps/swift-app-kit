@@ -98,26 +98,17 @@ if [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ]; then
   echo "Signing with App Store Connect API key $ASC_KEY_ID"
 fi
 
-# xcodebuild, with the API key when there is one. The key's options go first.
-xcb() {
-  if [ -n "$KEY" ]; then
-    xcodebuild -authenticationKeyPath "$KEY" -authenticationKeyID "$ASC_KEY_ID" \
-      -authenticationKeyIssuerID "$ASC_ISSUER_ID" "$@"
-  else
-    xcodebuild "$@"
-  fi
-}
+# The options archive and export share: the API key's go after -allowProvisioningUpdates, as
+# in the scripts this one replaced.
+set -- -allowProvisioningUpdates
+if [ -n "$KEY" ]; then
+  set -- "$@" -authenticationKeyPath "$KEY" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+fi
 
 # Runs a command, or only prints it on a dry run.
 run() {
   if [ "$DRY_RUN" = 1 ]; then
-    printf 'Would run:'
-    if [ "$1" = xcb ]; then
-      shift
-      printf ' xcodebuild'
-      [ -z "$KEY" ] || printf ' -authenticationKeyPath %s -authenticationKeyID %s -authenticationKeyIssuerID %s' "$KEY" "$ASC_KEY_ID" "$ASC_ISSUER_ID"
-    fi
-    printf ' %s' "$@"; printf '\n'
+    printf 'Would run:'; printf ' %s' "$@"; printf '\n'
   else
     "$@"
   fi
@@ -167,9 +158,9 @@ fi
 echo "Scheme $SCHEME in $(pwd)/$PROJECT, build $BUILD, team $TEAM_ID, $METHOD, $DESTINATION"
 
 if [ -z "$SKIP_ARCHIVE" ]; then
-  run xcb -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
+  run xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
     -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" \
-    -allowProvisioningUpdates CURRENT_PROJECT_VERSION="$BUILD" archive -quiet
+    "$@" CURRENT_PROJECT_VERSION="$BUILD" archive -quiet
 fi
 
 OPTIONS=$BUILD_DIR/ExportOptions-$METHOD.plist
@@ -186,8 +177,8 @@ cat > "$OPTIONS" <<PLIST
 PLIST
 [ "$DRY_RUN" = 1 ] && { echo "$OPTIONS:"; cat "$OPTIONS"; }
 
-run xcb -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTIONS" \
-  -exportPath "$EXPORT" -allowProvisioningUpdates
+run xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTIONS" \
+  -exportPath "$EXPORT" "$@"
 
 if [ "$DRY_RUN" = 1 ]; then
   [ -n "${INSTALL:-}" ] && echo "Would install $EXPORT/*.ipa on $INSTALL"

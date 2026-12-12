@@ -41,11 +41,12 @@ jobs:
           echo "SIMULATOR=$UDID" >> "$GITHUB_ENV"
           echo "Simulator $UDID"
 
-      # Builds the iOS-only code (WebAuthenticator) and runs the tests on iOS.
+      # Builds the iOS-only code (WebAuthenticator) and runs both libraries' tests on iOS.
+      # With two library products, Xcode's scheme for the whole package is <name>-Package.
       # The Keychain tests skip here: a package test bundle has no entitlements.
       - name: Tests on the iOS simulator
         run: |
-          xcodebuild test -scheme swift-app-kit -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet
+          xcodebuild test -scheme swift-app-kit-Package -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet
 
       # The Keychain tests, hosted in a small app that can use the Keychain.
       - name: Keychain tests in the test host

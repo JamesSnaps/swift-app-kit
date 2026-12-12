@@ -153,7 +153,8 @@ if [ -z "${TEAM_ID:-}" ] && [ -n "$SKIP_ARCHIVE" ]; then
 fi
 if [ -z "${TEAM_ID:-}" ]; then
   [ -d "$PROJECT" ] || die "no $PROJECT in $(pwd) to read DEVELOPMENT_TEAM from: set TEAM_ID"
-  TEAMS=$(xcodebuild -showBuildSettings -project "$PROJECT" -scheme "$SCHEME" -configuration Release |
+  TEAMS=$(xcodebuild -showBuildSettings -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
+    -destination 'generic/platform=iOS' |
     awk '$1 == "DEVELOPMENT_TEAM" && $2 == "=" && $3 != "" { print $3 }' | sort -u)
   case $TEAMS in
     "") die "no DEVELOPMENT_TEAM in $PROJECT's Release settings for $SCHEME: set it there, or TEAM_ID" ;;

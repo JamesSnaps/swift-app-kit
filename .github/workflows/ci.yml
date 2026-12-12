@@ -1,0 +1,57 @@
+# Tests on every push to main and every pull request.
+#
+# GitHub-hosted runners only: this repository is public, and a public repo's
+# pull requests must never reach a self-hosted machine.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Xcode 26 or later (swift-tools-version 6.2, iOS 26).
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: swift test (macOS)
+        run: swift test
+
+      - name: Pick an iPhone simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = [d for runtime, ds in json.load(sys.stdin)["devices"].items() if "iOS" in runtime for d in ds]
+          print(next(d["udid"] for d in reversed(devices) if d["name"].startswith("iPhone")))')
+          echo "SIMULATOR=$UDID" >> "$GITHUB_ENV"
+          echo "Simulator $UDID"
+
+      # Builds the iOS-only code (WebAuthenticator) and runs the tests on iOS.
+      # The Keychain tests skip here: a package test bundle has no entitlements.
+      - name: Tests on the iOS simulator
+        run: |
+          xcodebuild test -scheme swift-app-kit -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet
+
+      # The Keychain tests, hosted in a small app that can use the Keychain.
+      - name: Keychain tests in the test host
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd TestHost
+          xcodegen generate
+          xcodebuild test -project KeychainTestHost.xcodeproj -scheme KeychainTestHost \
+            -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet

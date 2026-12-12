@@ -1,0 +1,57 @@
+# A do-nothing iOS app for the tests that need a real Keychain. A package's own
+# test bundle on the simulator runs without entitlements, so SecItem calls fail
+# there (-34018); hosted in this signed-to-run-locally app, they work.
+#
+#   cd TestHost && xcodegen generate
+#   xcodebuild test -project KeychainTestHost.xcodeproj -scheme KeychainTestHost \
+#     -destination "platform=iOS Simulator,name=iPhone 17 Pro"
+#
+# Not part of the library: nothing here ships.
+name: KeychainTestHost
+options:
+  bundleIdPrefix: test.autheliakit
+  deploymentTarget:
+    iOS: "26.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+
+packages:
+  swift-app-kit:
+    path: ..
+
+targets:
+  KeychainTestHost:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: test.autheliakit.host
+        CODE_SIGN_ENTITLEMENTS: App/KeychainTestHost.entitlements
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+        # The second group in the entitlements, as an app names its shared group
+        # (SharedKeychainGroupTests).
+        TestKeychainGroup: $(AppIdentifierPrefix)test.autheliakit.shared
+    scheme:
+      testTargets: [KeychainTests]
+
+  KeychainTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ../Tests/AutheliaKitTests/TokenStoreTests.swift
+    dependencies:
+      - target: KeychainTestHost
+      - package: swift-app-kit
+        product: AutheliaKit
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES

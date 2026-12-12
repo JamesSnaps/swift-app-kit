@@ -1,6 +1,6 @@
 # swift-app-kit
 
-Plumbing shared by a family of small iOS apps, so it's written and fixed once instead of copied into each app. It has two libraries: `AutheliaKit` for signing in, and `CacheKit` for keeping the server's pictures on the phone.
+Plumbing shared by a family of small iOS apps, so it's written and fixed once instead of copied into each app. It has two libraries, `AutheliaKit` for signing in and `CacheKit` for keeping the server's pictures on the phone, and one script, `scripts/testflight.sh`, for sending a build to TestFlight.
 
 ## AutheliaKit
 
@@ -69,6 +69,55 @@ await images.removeAll()                                      // signing out
 
 It doesn't cache the server's JSON. That stays in each app, because what an app needs from it differs too much: one keeps a SQLite database shared with its extensions and an outbox of changes made offline, another only the last copy of a few documents.
 
+## scripts/testflight.sh
+
+Archives an app's Release build and uploads it to App Store Connect for TestFlight. It's a POSIX shell script for macOS with Xcode, and it holds nothing about any app: each app passes its scheme, its project and the name of its key file.
+
+```sh
+# From the app's repo, with the Xcode project (or XcodeGen's project.yml) in ios/:
+path/to/swift-app-kit/scripts/testflight.sh --project-dir ios --scheme MyApp --app myapp
+UPLOAD=0 …      # archive and export an App Store .ipa only
+DRY_RUN=1 …     # generate the project, read the team, print the commands, archive nothing
+```
+
+`--help` lists every option. What it does, in order:
+
+- `cd` to `--project-dir` (default: the current folder) and runs `xcodegen generate` if there's a `project.yml` (`XCODEGEN=0` skips it).
+- Reads the App Store Connect API key's ids from `~/.appstoreconnect/<app>.env`, or from the file `ASC_ENV` names. The file sets `ASC_KEY_ID` and `ASC_ISSUER_ID`, and the key itself is at `~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8` (or `ASC_KEY_PATH`). Signing and upload then use the key, not the account signed in to Xcode: since Xcode 27.1, xcodebuild doesn't see that account and fails with "No Accounts", or signs with a wildcard profile that has no Push or App Group. Keys are team-wide, so a team's apps can share one key. Without the file it warns and falls back to Xcode's account.
+- Takes the team from the app: `TEAM_ID` if set, otherwise `DEVELOPMENT_TEAM` from the project's Release build settings (`xcodebuild -showBuildSettings`). It stops if the scheme's targets name different teams. When it re-sends an existing archive, it uses the archive's own team.
+- Archives with `-allowProvisioningUpdates` and build number `yyyymmddHHMM` (UTC), so every upload is newer than the last. `BUILD` overrides it. The version stays the app's own `MARKETING_VERSION`.
+- Writes `ExportOptions-<method>.plist` and exports, uploading unless `UPLOAD=0`. Archives, exports and options go in `build/` inside the project folder, or in `--build-dir` (an app whose web build scans the whole repo can keep Xcode's output elsewhere).
+- Puts `/usr/bin` and `/bin` first on `PATH`, because Xcode's export copies with whichever `rsync` comes first, and Homebrew's 3.x breaks it ("Copy failed").
+
+Also:
+
+- `ARCHIVE=<path>` uploads (or exports) an archive made earlier, without building.
+- `ADHOC=1` exports an ad hoc `.ipa` (method `release-testing`) for devices registered with the team, such as children under 13 who can't use TestFlight. Each build runs for a year, until its profile expires. iOS opens an ad hoc app only with Developer Mode on.
+- `INSTALL="<device name or UDID>"`, with `ADHOC=1` or `UPLOAD=0`, installs the exported app on a device plugged in by cable with `devicectl`. If that fails (Developer Mode off), it tries Apple Configurator's `cfgutil`, which can put a first copy on but won't replace one.
+
+In GitHub Actions, on a self-hosted Mac runner that has the key (never on a pull request: that would run a branch's code with the signing key), check out this repo at a tag next to the app's:
+
+```yaml
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', '!ios/**/*.md']
+  workflow_dispatch:
+
+jobs:
+  testflight:
+    runs-on: [self-hosted, macOS, testflight]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: <owner>/swift-app-kit
+          ref: 1.2.0
+          path: .swift-app-kit
+          persist-credentials: false
+      - run: .swift-app-kit/scripts/testflight.sh --project-dir ios --scheme MyApp --app myapp
+```
+
 ## Testing
 
 ```sh
@@ -80,7 +129,7 @@ cd TestHost && xcodegen generate && xcodebuild test -project KeychainTestHost.xc
 
 CacheKit's tests run with `swift test` and on the simulator. AutheliaKit's tests are the apps' own, merged (the API-client ones run through a minimal client in `Stubs.swift`), plus a check that twenty requests for an expired token cause one refresh. `TokenStoreTests` is new: it pins the stored format and the Keychain behaviour above, including a real shared group.
 
-The Keychain tests need a process that may use the Keychain. A package's test bundle on the simulator has no entitlements, and `swift test` on macOS would use the login keychain, which can stop to ask for a password. So they're skipped there, and say why. `TestHost` is a do-nothing app that hosts them on the simulator, entitled to a second, shared group so the shared-group path runs for real. CI runs all three, on GitHub-hosted macOS runners only.
+The Keychain tests need a process that may use the Keychain. A package's test bundle on the simulator has no entitlements, and `swift test` on macOS would use the login keychain, which can stop to ask for a password. So they're skipped there, and say why. `TestHost` is a do-nothing app that hosts them on the simulator, entitled to a second, shared group so the shared-group path runs for real. CI runs all three, on GitHub-hosted macOS runners only, and checks `scripts/` with ShellCheck and a dry run of `testflight.sh`'s options on Linux.
 
 ## Where it came from
 

@@ -56,3 +56,31 @@ jobs:
           xcodegen generate
           xcodebuild test -project KeychainTestHost.xcodeproj -scheme KeychainTestHost \
             -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet
+
+  scripts:
+    # The shell scripts: ShellCheck, and testflight.sh's options and dry run (it needs no Xcode
+    # when given a team and no project.yml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+
+      - name: testflight.sh options
+        run: |
+          s=scripts/testflight.sh
+          fails() { if "$@" >/dev/null 2>&1; then echo "should have failed: $*"; exit 1; fi; }
+          sh "$s" --help | grep -q -- '--scheme NAME'
+          fails sh "$s" --app demo
+          fails sh "$s" --scheme Demo
+          fails sh "$s" --scheme Demo --app demo --nonsense
+          fails env INSTALL=phone TEAM_ID=T sh "$s" --scheme Demo --app demo
+          dir=$(mktemp -d)
+          out=$(HOME="$dir" DRY_RUN=1 TEAM_ID=TEAM123 BUILD=42 ADHOC=1 sh "$s" --project-dir "$dir" --scheme Demo --app demo)
+          echo "$out"
+          echo "$out" | grep -q 'archivePath build/Demo-42.xcarchive'
+          echo "$out" | grep -q '<string>release-testing</string>'
+          echo "$out" | grep -q '<string>TEAM123</string>'
+          echo "$out" | grep -q 'exportPath build/export-adhoc-42'

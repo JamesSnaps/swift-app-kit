@@ -17,10 +17,31 @@ struct DownloadLedger: Sendable {
         resumeFolder = directory.appendingPathComponent(safe + "-resume", isDirectory: true)
     }
 
-    func load() -> [String: DownloadItem] {
-        guard let data = try? Data(contentsOf: file),
-              let items = try? Self.decoder.decode([DownloadItem].self, from: data) else { return [:] }
-        return Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+    /// What was on disk. `damaged`: the file was there but couldn't be read at all; it's moved
+    /// aside (`<name>.damaged.json`) rather than overwritten, and the manager then leaves tasks it
+    /// has no record of alone instead of cancelling them. One record that can't be read (a newer
+    /// version's) is skipped; the others still load.
+    struct Loaded {
+        var items: [String: DownloadItem] = [:]
+        var damaged = false
+    }
+
+    func load() -> Loaded {
+        guard let data = try? Data(contentsOf: file) else { return Loaded() }
+        guard let list = try? Self.decoder.decode([Lossy].self, from: data) else {
+            let aside = file.deletingPathExtension().appendingPathExtension("damaged.json")
+            try? FileManager.default.removeItem(at: aside)
+            try? FileManager.default.moveItem(at: file, to: aside)
+            return Loaded(damaged: true)
+        }
+        let items = list.compactMap(\.item)
+        return Loaded(items: Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { $1 }))
+    }
+
+    /// One record, or nil when it can't be read.
+    private struct Lossy: Decodable {
+        let item: DownloadItem?
+        init(from decoder: any Decoder) throws { item = try? DownloadItem(from: decoder) }
     }
 
     func save(_ items: [String: DownloadItem]) {

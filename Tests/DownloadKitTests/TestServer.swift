@@ -41,6 +41,8 @@ final class TestServer: @unchecked Sendable {
     private var unsized: Set<String> = []
     /// Per path: claim this Content-Length (and send only that many bytes), whatever the file's size.
     private var claimedLength: [String: Int] = [:]
+    /// Content-Type by path (default application/octet-stream).
+    private var types: [String: String] = [:]
     private var currentETag = "\"v1-5f3a\""
 
     var etag: String { lock.withLock { currentETag } }
@@ -89,6 +91,7 @@ final class TestServer: @unchecked Sendable {
     func ignoreRanges(_ path: String, honest: Bool) { lock.withLock { rangeless[path] = honest } }
     func withoutLength(_ path: String) { lock.withLock { _ = unsized.insert(path) } }
     func claimLength(_ path: String, _ bytes: Int) { lock.withLock { claimedLength[path] = bytes } }
+    func contentType(_ path: String, _ type: String) { lock.withLock { types[path] = type } }
     /// Replaces a file with a new version: a new ETag, as a static server gives a changed file.
     func replace(_ path: String, _ data: Data, etag: String) { lock.withLock { files[path] = data; currentETag = etag } }
 
@@ -140,6 +143,7 @@ final class TestServer: @unchecked Sendable {
             return (files[path], drop, error, tickets[path], self.pacing, !unvalidated.contains(path))
         }
         let (etag, honestRangeless, unsizedBody, claimed) = lock.withLock { (currentETag, rangeless[path], unsized.contains(path), claimedLength[path]) }
+        let type = lock.withLock { types[path] ?? "application/octet-stream" }
         if let ticket, query["ticket"] != ticket { return send(status: 403, json: #"{"error":"This link has expired."}"#, on: connection) }
         if let error { return send(status: error, json: #"{"error":"Something went wrong."}"#, on: connection) }
         guard let file else { return send(status: 404, json: #"{"error":"Not found"}"#, on: connection) }
@@ -163,7 +167,7 @@ final class TestServer: @unchecked Sendable {
             status = 206
         }
         var response = "HTTP/1.1 \(status) \(status == 206 ? "Partial Content" : "OK")\r\n"
-        response += "Content-Type: application/octet-stream\r\n"
+        response += "Content-Type: \(type)\r\n"
         response += honestRangeless == true ? "Accept-Ranges: none\r\n" : "Accept-Ranges: bytes\r\n"
         if validated { response += "ETag: \(etag)\r\nLast-Modified: \(lastModified)\r\n" }
         if let claimed {

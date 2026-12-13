@@ -68,7 +68,7 @@ import Testing
         item.resumable = true
         ledger.save([item.id: item])
         ledger.saveResumeData(Data("resume".utf8), for: item.id)
-        let loaded = try #require(ledger.load()[item.id])
+        let loaded = try #require(ledger.load().items[item.id])
         #expect(loaded.request == item.request)
         #expect(loaded.state == .paused)
         #expect(loaded.bytesWritten == 4)

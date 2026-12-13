@@ -21,6 +21,12 @@ public struct DownloadRequest: Codable, Sendable, Hashable {
     public var allowsExpensiveNetworkAccess: Bool
     /// False: waits while Low Data Mode is on.
     public var allowsConstrainedNetworkAccess: Bool
+    /// False: never uses a cellular interface at all, hotspot or not (stricter than
+    /// `allowsExpensiveNetworkAccess`, which a phone may not apply to every cellular network).
+    public var allowsCellularAccess: Bool
+    /// False (the default): a 2xx answer whose type is `text/html` isn't kept as the file. A
+    /// sign-in page after a redirect is the usual cause.
+    public var acceptsHTML: Bool
     /// Extra request headers. Background tasks keep the headers they were made with, even when
     /// they're retried or resumed days later, so don't put an expiring token here: sign the URL.
     public var headers: [String: String]
@@ -29,6 +35,7 @@ public struct DownloadRequest: Codable, Sendable, Hashable {
 
     public init(id: String, url: URL, destination: String, expectedBytes: Int64? = nil, group: String? = nil,
                 allowsExpensiveNetworkAccess: Bool = true, allowsConstrainedNetworkAccess: Bool = true,
+                allowsCellularAccess: Bool = true, acceptsHTML: Bool = false,
                 headers: [String: String] = [:], userInfo: [String: String] = [:]) {
         self.id = id
         self.url = url
@@ -37,8 +44,32 @@ public struct DownloadRequest: Codable, Sendable, Hashable {
         self.group = group
         self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
         self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        self.allowsCellularAccess = allowsCellularAccess
+        self.acceptsHTML = acceptsHTML
         self.headers = headers
         self.userInfo = userInfo
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, url, destination, expectedBytes, group, allowsExpensiveNetworkAccess, allowsConstrainedNetworkAccess,
+             allowsCellularAccess, acceptsHTML, headers, userInfo
+    }
+
+    /// Records written by an older or newer version still read: anything but the id, URL and
+    /// destination has a default.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        url = try c.decode(URL.self, forKey: .url)
+        destination = try c.decode(String.self, forKey: .destination)
+        expectedBytes = try? c.decodeIfPresent(Int64.self, forKey: .expectedBytes)
+        group = try? c.decodeIfPresent(String.self, forKey: .group)
+        allowsExpensiveNetworkAccess = (try? c.decodeIfPresent(Bool.self, forKey: .allowsExpensiveNetworkAccess)) ?? true
+        allowsConstrainedNetworkAccess = (try? c.decodeIfPresent(Bool.self, forKey: .allowsConstrainedNetworkAccess)) ?? true
+        allowsCellularAccess = (try? c.decodeIfPresent(Bool.self, forKey: .allowsCellularAccess)) ?? true
+        acceptsHTML = (try? c.decodeIfPresent(Bool.self, forKey: .acceptsHTML)) ?? false
+        headers = (try? c.decodeIfPresent([String: String].self, forKey: .headers)) ?? [:]
+        userInfo = (try? c.decodeIfPresent([String: String].self, forKey: .userInfo)) ?? [:]
     }
 }
 
@@ -62,6 +93,9 @@ public enum DownloadFailure: Codable, Sendable, Hashable {
     case network(Int)
     /// The file couldn't be put in place (no space, a bad destination).
     case file(String)
+    /// A 2xx answer that wasn't the file: a web page (see `acceptsHTML`), or, with no
+    /// Content-Length, a body whose size isn't the request's `expectedBytes`.
+    case unexpectedBody(String)
 }
 
 /// One download as the manager knows it.
@@ -76,6 +110,9 @@ public struct DownloadItem: Codable, Sendable, Hashable, Identifiable {
     public var attempts: Int
     /// Fresh URLs asked of the app in a row (401, 403, 410).
     public var refreshes: Int
+    /// Times in a row it has stopped as `.failed` (reset when it finishes), for an app that
+    /// resumes failed downloads later with a back-off of its own.
+    public var failures: Int
     /// Resume data is kept for it, so it carries on from `bytesWritten`.
     public var resumable: Bool
     /// The finished file's ETag or Last-Modified, as the server sent them.
@@ -93,9 +130,35 @@ public struct DownloadItem: Codable, Sendable, Hashable, Identifiable {
         bytesExpected = request.expectedBytes
         attempts = 0
         refreshes = 0
+        failures = 0
         resumable = false
         createdAt = now
         updatedAt = now
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case request, state, bytesWritten, bytesExpected, failure, attempts, refreshes, failures, resumable, validator,
+             createdAt, updatedAt, finishedAt
+    }
+
+    /// Older and newer records still read: anything but the request and state has a default,
+    /// and a failure this version doesn't know reads as none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        request = try c.decode(DownloadRequest.self, forKey: .request)
+        state = try c.decode(DownloadState.self, forKey: .state)
+        bytesWritten = (try? c.decodeIfPresent(Int64.self, forKey: .bytesWritten)) ?? 0
+        bytesExpected = try? c.decodeIfPresent(Int64.self, forKey: .bytesExpected)
+        failure = try? c.decodeIfPresent(DownloadFailure.self, forKey: .failure)
+        attempts = (try? c.decodeIfPresent(Int.self, forKey: .attempts)) ?? 0
+        refreshes = (try? c.decodeIfPresent(Int.self, forKey: .refreshes)) ?? 0
+        failures = (try? c.decodeIfPresent(Int.self, forKey: .failures)) ?? 0
+        resumable = (try? c.decodeIfPresent(Bool.self, forKey: .resumable)) ?? false
+        validator = try? c.decodeIfPresent(String.self, forKey: .validator)
+        let now = Date()
+        createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? now
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? createdAt
+        finishedAt = try? c.decodeIfPresent(Date.self, forKey: .finishedAt)
     }
 
     /// 0…1, when the size is known.
@@ -113,7 +176,8 @@ public struct DownloadItem: Codable, Sendable, Hashable, Identifiable {
 }
 
 /// What the manager tells the app, on `events`. Every change is also in `items()`, so an app
-/// that wasn't listening (relaunched in the background) loses nothing.
+/// that wasn't listening (relaunched in the background), or one that fell more than the
+/// stream's buffer behind, loses nothing by reading `items()` again.
 public enum DownloadEvent: Sendable, Equatable {
     /// Bytes arrived (at most every `progressInterval` per download).
     case progress(DownloadItem)

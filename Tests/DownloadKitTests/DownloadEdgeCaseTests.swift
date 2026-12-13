@@ -5,9 +5,8 @@
 // disk, an app killed while a retry waits, damaged records and resume data, and the events
 // stream and the manager's lifetime.
 //
-// The short-body tests assert today's behaviour (expectedBytes isn't checked), as a design note.
-// Tests marked `withKnownIssue` show behaviour that looks wrong today; they pass while it stays
-// wrong, and fail ("known issue was not recorded") once it's fixed, so the marker can go.
+// Short bodies: with no Content-Length, the body must come to the request's `expectedBytes`;
+// with one, URLSession has checked it and the bytes that came are trusted.
 
 import Foundation
 import Testing
@@ -180,22 +179,23 @@ import Testing
         let asked = f.server.requests(for: "/mid").map { $0.range ?? "whole" }
         #expect(try Data(contentsOf: f.files.appendingPathComponent("mid.bin")) == data, "requests: \(asked)")
         #expect(asked.count == 3, "requests: \(asked)")
-        // After the 500, the download should still carry on from its resume data. Today the 500's
-        // task uses the resume data up, the next attempt fails locally on the stale copy (counted
-        // as a failure), and the one after starts from the beginning.
-        withKnownIssue("after an error page on a resumed request, the download starts again from the beginning") {
-            #expect(asked.last != "whole", "after the 500 it started again from the beginning: \(asked)")
-        }
+        // The 500 answered a resumed request, so the partial file its resume data points at has
+        // gone (URLSession replaces it with the error page; there's no keeping it). The next
+        // attempt starts from the beginning straight away, rather than first spending a retry
+        // failing locally on the stale resume data: two restarts in all, the drop's and the 500's.
+        #expect(asked.last == "whole", "\(asked)")
+        let restarts = events.all.filter { if case .resumed(let item) = $0 { item.id == "mid" } else { false } }.count
+        #expect(restarts == 2, "\(restarts) restarts for requests \(asked)")
+        #expect(downloads.item("mid")?.attempts == 0)
         downloads.invalidate()
     }
 
     // MARK: Short bodies
 
     /// A body with no Content-Length that ends early (the connection closes, so it looks whole to
-    /// URLSession) when the app said how big the file is. Today the short file is kept as finished:
-    /// `expectedBytes` is a hint, not checked (Bookspan deliberately trusts the bytes that arrived
-    /// over Audiobookshelf's size). Asserted as it is, so a change here is a decision.
-    @Test func aShortBodyWithoutALengthIsKeptAsFinishedToday() async throws {
+    /// URLSession) when the app said how big the file is: not kept. It's tried again from the
+    /// beginning, and with the retry limit reached it fails, leaving nothing in the files folder.
+    @Test func aShortBodyWithoutALengthIsNotKept() async throws {
         let f = try await fixture()
         defer { f.cleanUp() }
         f.server.serve("/nolen", Self.bytes(300_000, seed: 5))
@@ -207,14 +207,35 @@ import Testing
         await downloads.restore()
         downloads.start(DownloadRequest(id: "nl", url: f.server.url("/nolen"), destination: "nl.bin", expectedBytes: 300_000))
         try await wait("an outcome") { events.finished("nl") || events.failed("nl") != nil }
-        #expect(events.finished("nl"))
-        #expect(downloads.item("nl")?.bytesWritten == 100_000, "kept \(downloads.item("nl")?.bytesWritten ?? -1) of 300000 bytes")
+        #expect(!events.finished("nl"))
+        if case .unexpectedBody = events.failed("nl")?.failure {} else {
+            Issue.record("expected unexpectedBody, got \(String(describing: events.failed("nl")?.failure))")
+        }
+        #expect(f.server.requests(for: "/nolen").count == 2)
+        #expect(Self.files(under: f.files).isEmpty, "\(Self.files(under: f.files))")
         downloads.invalidate()
     }
 
-    /// A Content-Length that's smaller than the file (a stale proxy header) when the app knows
-    /// the file's size: kept as finished at the shorter length, as above.
-    @Test func aLengthSmallerThanExpectedIsKeptAsFinishedToday() async throws {
+    /// The same body without a Content-Length, but whole: kept.
+    @Test func aWholeBodyWithoutALengthIsKept() async throws {
+        let f = try await fixture()
+        defer { f.cleanUp() }
+        let data = Self.bytes(300_000, seed: 5)
+        f.server.serve("/whole", data)
+        f.server.withoutLength("/whole")
+        let downloads = manager(f, retryLimit: 1)
+        let events = Events(downloads)
+        await downloads.restore()
+        downloads.start(DownloadRequest(id: "wh", url: f.server.url("/whole"), destination: "wh.bin", expectedBytes: 300_000))
+        try await wait("an outcome") { events.finished("wh") || events.failed("wh") != nil }
+        #expect(try Data(contentsOf: f.files.appendingPathComponent("wh.bin")) == data)
+        downloads.invalidate()
+    }
+
+    /// A Content-Length that's smaller than the file the app expected (a stale proxy header, or
+    /// the app's size is wrong): URLSession got every byte the answer promised, so what came is
+    /// trusted over `expectedBytes`, and kept at the shorter length.
+    @Test func aBodyMatchingItsContentLengthIsTrustedOverExpectedBytes() async throws {
         let f = try await fixture()
         defer { f.cleanUp() }
         f.server.serve("/claim", Self.bytes(300_000, seed: 5))
@@ -226,6 +247,29 @@ import Testing
         try await wait("an outcome") { events.finished("cl") || events.failed("cl") != nil }
         #expect(events.finished("cl"))
         #expect(downloads.item("cl")?.bytesWritten == 120_000, "kept \(downloads.item("cl")?.bytesWritten ?? -1) of 300000 bytes")
+        downloads.invalidate()
+    }
+
+    /// A 200 that's a web page (a sign-in page after a redirect) isn't kept as the file; a
+    /// request that accepts HTML keeps it.
+    @Test func aWebPageIsNotKeptAsTheFileUnlessHTMLIsAccepted() async throws {
+        let f = try await fixture()
+        defer { f.cleanUp() }
+        let page = Data("<!doctype html><title>Sign in</title>".utf8)
+        f.server.serve("/page", page)
+        f.server.contentType("/page", "text/html; charset=utf-8")
+        let downloads = manager(f, retryLimit: 1)
+        let events = Events(downloads)
+        await downloads.restore()
+        downloads.start(DownloadRequest(id: "pg", url: f.server.url("/page"), destination: "pg.bin"))
+        try await wait("an outcome") { events.finished("pg") || events.failed("pg") != nil }
+        if case .unexpectedBody = events.failed("pg")?.failure {} else {
+            Issue.record("expected unexpectedBody, got \(String(describing: events.failed("pg")?.failure))")
+        }
+        #expect(Self.files(under: f.files).isEmpty)
+        downloads.start(DownloadRequest(id: "pg2", url: f.server.url("/page"), destination: "pg.html", acceptsHTML: true))
+        try await wait("the page") { events.finished("pg2") || events.failed("pg2") != nil }
+        #expect(try Data(contentsOf: f.files.appendingPathComponent("pg.html")) == page)
         downloads.invalidate()
     }
 
@@ -316,21 +360,10 @@ import Testing
             default: break
             }
         }
-        if how == "cancel" {
-            // didFinishDownloadingTo checks the record, then moves the file: a cancel (and the app
-            // deleting the file) in between leaves a file with no record. About 1 round in 40 on a Mac.
-            withKnownIssue("a cancel racing didFinishDownloadingTo leaves the file with no record", isIntermittent: true) {
-                #expect(mismatches.isEmpty, "\(how) as it finished (\(hits) of 40 caught before .finished): \(mismatches)")
-            }
-        } else {
-            // pause() marks the task as stopping, then awaits cancelByProducingResumeData. If the
-            // task had already finished, didFinishDownloadingTo still moves the file and marks the
-            // record finished, and pause then overwrites that with .paused (resumable false). Seen
-            // in 4 rounds of 40 on CI's iOS simulator (none in 3 runs on a Mac).
-            withKnownIssue("a pause racing didFinishDownloadingTo leaves a finished file marked paused", isIntermittent: true) {
-                #expect(mismatches.isEmpty, "\(how) as it finished (\(hits) of 40 caught before .finished): \(mismatches)")
-            }
-        }
+        // The finished file is put in place and its record marked finished in one step, under the
+        // manager's lock, only if the record still wants that task's file: a cancel before it
+        // discards the file, and a pause that loses the race leaves the finish alone.
+        #expect(mismatches.isEmpty, "\(how) as it finished (\(hits) of 40 caught before .finished): \(mismatches)")
         downloads.invalidate()
     }
 
@@ -506,9 +539,7 @@ import Testing
             return first
         }
         listener.cancel()
-        withKnownIssue("events never finishes: the continuation isn't finished by invalidate()") {
-            #expect(finishedByItself, "a for-await over events is still waiting after invalidate()")
-        }
+        #expect(finishedByItself, "a for-await over events is still waiting after invalidate()")
     }
 
     /// The manager goes away once it's invalidated and nothing holds it.

@@ -27,13 +27,25 @@
 //   `didFinishDownloadingTo` returns: iOS deletes the temporary file afterwards.
 // - A response that isn't 2xx is never kept as the file. A 401, 403 or 410 asks the app for a
 //   fresh URL (`refreshURL`; signed links expire) and starts that file again from the beginning,
-//   as old resume data would ask with the old URL. A 416 starts again from the beginning.
+//   as old resume data would ask with the old URL. Any other refusal (a 416, a 5xx) starts again
+//   from the beginning too: once an error page has answered a resumed request, its resume data
+//   points at a partial file the session no longer has.
+// - A 2xx that isn't the file isn't kept either: a `text/html` page (a sign-in page after a
+//   redirect) unless the request accepts HTML, or, when the answer had no Content-Length, a body
+//   whose size isn't the request's `expectedBytes`. With a Content-Length, URLSession has already
+//   checked the body against it, and the bytes that came are trusted over `expectedBytes`.
+// - A finished file is moved aside first, then put in place and its record marked finished in
+//   one step, so a pause or cancel racing the finish can't leave a file with no record (the app
+//   may have deleted that file already) or a finished file marked paused.
 // - A dropped connection keeps the resume data iOS gives (the server must send `ETag` or
 //   `Last-Modified` and accept ranges) and carries on from there, `retryLimit` times in a row.
 //   Pausing keeps resume data too.
 // - `restore()` at launch: tasks iOS still has are reconnected, records whose task is gone (the
 //   app was force-quit, or the session was new) are started again from their resume data, and
-//   tasks with no record are cancelled.
+//   tasks with no record are cancelled, unless the records file was damaged (then nothing is
+//   cancelled; the damaged file is kept aside).
+// - The records are written in the order they changed: a write that's overtaken by a newer one
+//   is skipped, so an older snapshot never lands last.
 
 import Foundation
 import Synchronization
@@ -84,14 +96,18 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
     public let configuration: Configuration
     /// Where finished files go: each request's `destination` is relative to it.
     public let filesDirectory: URL
-    /// Progress, completions and failures. One listener; events wait for it (up to a limit:
-    /// the oldest progress goes first) until it comes.
+    /// Progress, completions and failures. One listener. Events wait for it until it comes, up
+    /// to 2000; past that the oldest go, whatever they are, so a listener that fell behind (or
+    /// came late) reads `items()` again: every change is there. Finishes when the manager is
+    /// invalidated.
     public let events: AsyncStream<DownloadEvent>
 
     private let ledger: DownloadLedger
     private let refreshURL: (@Sendable (DownloadItem) async -> URL?)?
     private let continuation: AsyncStream<DownloadEvent>.Continuation
     private let state: Mutex<State>
+    /// The newest snapshot of the records written so far (State.generation).
+    private let written = Mutex<Int>(0)
     private var session: URLSession!
     private var restoring: Task<Void, Never>!
 
@@ -99,6 +115,8 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         var items: [String: DownloadItem] = [:]
         /// Running tasks by download id.
         var tasks: [String: URLSessionDownloadTask] = [:]
+        /// Started, its task not made yet: another start of it in the meantime does nothing.
+        var launching: Set<String> = []
         /// Tasks the manager is stopping itself (pause, cancel, replace): their completion is
         /// expected and isn't a failure.
         var stopping: Set<Int> = []
@@ -109,7 +127,19 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         /// failure count, so a server that keeps dropping a download it can't resume (no
         /// validators) is given up on after `retryLimit`, not retried for ever.
         var floors: [String: Int64] = [:]
+        /// A 2xx task whose body wasn't the file, and why, for its completion to act on.
+        var unexpected: [Int: String] = [:]
+        /// Tasks made from resume data: if one fails at once with nothing to carry on from, the
+        /// resume data was stale, and starting again from the beginning isn't counted as a retry.
+        var fromResumeData: Set<Int> = []
+        /// Counts changes to `items`, so the records on disk are never an older snapshot.
+        var generation = 0
+        /// The records file was there but couldn't be read: tasks with no record are left alone.
+        var ledgerDamaged = false
         var backgroundCompletion: (@Sendable () -> Void)?
+        /// The session said it had delivered everything before the app handed over its handler
+        /// (`handleEvents` came late): the handler is called as soon as it comes.
+        var eventsDrained = false
         /// `restore()` has reconnected to the session's tasks: until then, `start` only records,
         /// so a task iOS kept isn't started a second time.
         var restored = false
@@ -126,7 +156,8 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         self.filesDirectory = filesDirectory
         self.refreshURL = refreshURL
         ledger = DownloadLedger(directory: stateDirectory, name: configuration.identifier)
-        state = Mutex(State(items: ledger.load()))
+        let loaded = ledger.load()
+        state = Mutex(State(items: loaded.items, ledgerDamaged: loaded.damaged))
         (events, continuation) = AsyncStream.makeStream(of: DownloadEvent.self, bufferingPolicy: .bufferingNewest(2000))
         super.init()
         let queue = OperationQueue()
@@ -211,14 +242,18 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
             let launchNow = s.restored
             if var existing = s.items[request.id] {
                 switch existing.state {
-                case .running where s.tasks[request.id] != nil:
+                case .running where s.tasks[request.id] != nil || s.launching.contains(request.id):
                     return .none
                 case .finished where FileManager.default.fileExists(atPath: fileURL(for: existing.request).path):
                     return .none
                 case .finished:
                     existing = DownloadItem(request: request, now: now)
                 default:
+                    // Resume data carries the request it was made with, network rules included.
                     let changedURL = existing.request.url != request.url
+                        || existing.request.allowsExpensiveNetworkAccess != request.allowsExpensiveNetworkAccess
+                        || existing.request.allowsConstrainedNetworkAccess != request.allowsConstrainedNetworkAccess
+                        || existing.request.allowsCellularAccess != request.allowsCellularAccess
                     existing.request = request
                     if existing.bytesExpected == nil { existing.bytesExpected = request.expectedBytes }
                     existing.state = .running
@@ -226,7 +261,8 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
                     existing.attempts = 0
                     existing.refreshes = 0
                     existing.updatedAt = now
-                    // Resume data asks again with the URL it was made with: an expired link stays expired.
+                    // Resume data asks again with the URL and rules it was made with: an expired link
+                    // stays expired, and a download let onto mobile data would still wait for Wi‑Fi.
                     if changedURL, existing.resumable {
                         existing.resumable = false
                         existing.bytesWritten = 0
@@ -237,6 +273,7 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
             } else {
                 s.items[request.id] = DownloadItem(request: request, now: now)
             }
+            if launchNow { s.launching.insert(request.id) }
             return launchNow ? .launch : .record
         }
         guard action != .none else { return }
@@ -252,18 +289,22 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
             return task
         }) else { return }
         let data = await task.cancelByProducingResumeData()
+        // Meanwhile it may have finished (the finish wins), been cancelled, or been started
+        // again with another task: then there's nothing to pause, and no resume data to keep.
         let paused: DownloadItem? = state.withLock { s in
+            guard s.tasks[id] === task else { return nil }
             s.tasks[id] = nil
-            guard var item = s.items[id] else { return nil }
+            guard var item = s.items[id], item.state == .running else { return nil }
             item.state = .paused
             item.resumable = data != nil
             item.updatedAt = Date()
             s.items[id] = item
             return item
         }
-        if let data { ledger.saveResumeData(data, for: id) }
+        guard let paused else { return }
+        if let data { ledger.saveResumeData(data, for: id) } else { ledger.removeResumeData(id) }
         persist()
-        if let paused { continuation.yield(.paused(paused)) }
+        continuation.yield(.paused(paused))
     }
 
     /// Carries on with a paused or failed download.
@@ -325,37 +366,24 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
 
     private func reconnect() async {
         let tasks = await session.allTasks
-        var restart: [String] = []
-        var orphans: [URLSessionTask] = []
-        var finishing: [String] = []
-        state.withLock { s in
-            var live = Set<String>()
-            for task in tasks {
-                // Finished while the app was gone: its events are on their way. Give them a
-                // moment rather than downloading the file again.
-                if task.state == .completed, let id = task.taskDescription, s.items[id]?.state == .running {
-                    live.insert(id)
-                    finishing.append(id)
-                    continue
-                }
-                guard let download = task as? URLSessionDownloadTask, let id = task.taskDescription,
-                      s.items[id]?.state == .running, !live.contains(id),
-                      task.state == .running || task.state == .suspended else {
-                    if task.state != .completed && task.state != .canceling { orphans.append(task) }
-                    continue
-                }
-                live.insert(id)
+        let byIdentifier = Dictionary(tasks.map { ($0.taskIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
+        let snapshots = tasks.map { ReconnectPlan.Snapshot(identifier: $0.taskIdentifier, id: $0.taskDescription, state: $0.state,
+                                                        download: $0 is URLSessionDownloadTask) }
+        let plan: ReconnectPlan = state.withLock { s in
+            let running = Set(s.items.values.filter { $0.state == .running }.map(\.id))
+            let plan = ReconnectPlan.make(tasks: snapshots, running: running, attached: Set(s.tasks.keys), keepOrphans: s.ledgerDamaged)
+            for (id, identifier) in plan.attach {
+                guard let download = byIdentifier[identifier] as? URLSessionDownloadTask else { continue }
                 s.tasks[id] = download
-                if task.state == .suspended { task.resume() }
+                if download.state == .suspended { download.resume() }
             }
-            for item in s.items.values where item.state == .running && !live.contains(item.id) && s.tasks[item.id] == nil {
-                restart.append(item.id)
-            }
-            for task in orphans { s.stopping.insert(task.taskIdentifier) }
+            for identifier in plan.orphans { s.stopping.insert(identifier) }
             s.restored = true
+            return plan
         }
-        for task in orphans { task.cancel() }
-        for id in restart { launch(id, resumed: true) }
+        for identifier in plan.orphans { byIdentifier[identifier]?.cancel() }
+        for id in plan.restart { launch(id, resumed: true) }
+        let finishing = plan.finishing
         if !finishing.isEmpty {
             // If those events never come, start the records again.
             Task {
@@ -372,7 +400,15 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
     /// has delivered every event (`urlSessionDidFinishEvents`), on the main queue.
     public func handleEvents(forBackgroundURLSession identifier: String, completionHandler: @escaping @Sendable () -> Void) -> Bool {
         guard identifier == configuration.identifier else { return false }
-        state.withLock { $0.backgroundCompletion = completionHandler }
+        let drained = state.withLock { s -> Bool in
+            guard !s.eventsDrained else {
+                s.eventsDrained = false
+                return true
+            }
+            s.backgroundCompletion = completionHandler
+            return false
+        }
+        if drained { DispatchQueue.main.async { completionHandler() } }
         return true
     }
 
@@ -384,21 +420,26 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
             s.tasks = [:]
         }
         session.invalidateAndCancel()
+        continuation.finish()
     }
 
     private enum Action { case none, record, launch }
 
     /// Makes and starts the task for a record: from its resume data if there is some.
     private func launch(_ id: String, resumed: Bool) {
+        defer { _ = state.withLock { $0.launching.remove(id) } }
         guard let item = item(id) else { return }
         let task: URLSessionDownloadTask
+        var fromResumeData = false
         if item.resumable, let data = ledger.resumeData(id) {
             task = session.downloadTask(withResumeData: data)
+            fromResumeData = true
         } else {
             if item.resumable { mark(id) { $0.resumable = false; $0.bytesWritten = 0 } }
             var request = URLRequest(url: item.request.url)
             request.allowsExpensiveNetworkAccess = item.request.allowsExpensiveNetworkAccess
             request.allowsConstrainedNetworkAccess = item.request.allowsConstrainedNetworkAccess
+            request.allowsCellularAccess = item.request.allowsCellularAccess
             for (name, value) in item.request.headers { request.setValue(value, forHTTPHeaderField: name) }
             task = session.downloadTask(with: request)
         }
@@ -413,8 +454,10 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
                 old.cancel()
             }
             s.tasks[id] = task
+            if fromResumeData { s.fromResumeData.insert(task.taskIdentifier) }
             current.updatedAt = Date()
             s.items[id] = current
+            s.generation += 1
             return current
         }
         guard let started else { return }
@@ -429,15 +472,27 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
             change(&item)
             item.updatedAt = Date()
             s.items[id] = item
+            s.generation += 1
             return item
         }
         if changed != nil { persist() }
         return changed
     }
 
+    /// Writes the records as they are now. Two writes racing each other can't leave the older
+    /// snapshot on disk: each takes a generation with its snapshot, and one that's been
+    /// overtaken by a newer write is skipped.
     private func persist() {
-        let snapshot = state.withLock { s -> [String: DownloadItem]? in s.dead ? nil : s.items }
-        if let snapshot { ledger.save(snapshot) }
+        guard let (snapshot, generation) = state.withLock({ s -> ([String: DownloadItem], Int)? in
+            guard !s.dead else { return nil }
+            s.generation += 1
+            return (s.items, s.generation)
+        }) else { return }
+        written.withLock { newest in
+            guard generation > newest else { return }
+            ledger.save(snapshot)
+            newest = generation
+        }
     }
 
     /// The record a task belongs to, by its description, while the manager is alive.
@@ -454,13 +509,20 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
     /// or stop.
     private func settle(_ task: URLSessionTask, error: Error?) {
         guard let id = task.taskDescription else { return }
-        let (expected, refused): (Bool, Int?) = state.withLock { s in
+        let (expected, refused, unexpected, fromResumeData): (Bool, Int?, String?, Bool) = state.withLock { s in
             let expected = s.stopping.remove(task.taskIdentifier) != nil
             let refused = s.refused.removeValue(forKey: task.taskIdentifier)
+            let unexpected = s.unexpected.removeValue(forKey: task.taskIdentifier)
+            let fromResumeData = s.fromResumeData.remove(task.taskIdentifier) != nil
             if !expected, s.tasks[id] === task { s.tasks[id] = nil }
-            return (expected, refused)
+            return (expected, refused, unexpected, fromResumeData)
         }
         guard !expected, let item = record(for: task), item.state == .running else { return }
+        if let reason = unexpected {
+            // Not the file: whatever came is no use to carry on from.
+            ledger.removeResumeData(id)
+            return retry(id, failure: .unexpectedBody(reason), fresh: true)
+        }
         if let status = refused {
             switch status {
             case 401, 403, 410:
@@ -475,17 +537,25 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
                     self.mark(id) { $0.request.url = url; $0.resumable = false; $0.bytesWritten = 0 }
                     self.launch(id, resumed: true)
                 }
-            case 416:
-                // The ranges no longer fit the file (it changed): from the beginning.
+            default:
+                // 416: the ranges no longer fit the file (it changed). Anything else (a 5xx):
+                // the error page took the place of the partial file the resume data points at.
+                // Either way, from the beginning, rather than spend a retry on stale resume data.
                 ledger.removeResumeData(id)
                 retry(id, failure: .http(status), fresh: true)
-            default:
-                retry(id, failure: .http(status), fresh: false)
             }
             return
         }
         guard let error else { return }
         let nsError = error as NSError
+        if fromResumeData, task.response == nil, nsError.userInfo[NSURLSessionDownloadTaskResumeData] == nil,
+           (error as? URLError)?.code != .cancelled {
+            // The resume data couldn't be used (its partial file has gone): start again from the
+            // beginning now, without counting it as a failed attempt.
+            ledger.removeResumeData(id)
+            mark(id) { $0.resumable = false; $0.bytesWritten = 0 }
+            return launch(id, resumed: true)
+        }
         state.withLock { s in
             if let reached = s.items[id]?.bytesWritten { s.floors[id] = max(s.floors[id] ?? 0, reached) }
         }
@@ -504,6 +574,7 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         state.withLock { s in
             if let reached = s.items[id]?.bytesWritten { s.floors[id] = max(s.floors[id] ?? 0, reached) }
         }
+        if fresh { ledger.removeResumeData(id) }
         guard let item = mark(id, { $0.attempts += 1; if fresh { $0.resumable = false; $0.bytesWritten = 0 } }) else { return }
         guard item.attempts <= configuration.retryLimit else { return fail(id, failure) }
         // A short wait, longer each time: an outage shouldn't be hammered.
@@ -516,7 +587,7 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
     }
 
     private func fail(_ id: String, _ failure: DownloadFailure) {
-        if let failed = mark(id, { $0.state = .failed; $0.failure = failure }) {
+        if let failed = mark(id, { $0.state = .failed; $0.failure = failure; $0.failures += 1 }) {
             continuation.yield(.failed(failed))
         }
     }
@@ -586,53 +657,146 @@ extension DownloadManager: URLSessionDownloadDelegate {
             state.withLock { $0.refused[downloadTask.taskIdentifier] = status }
             return
         }
-        // The temporary file goes when this returns: move it into place now.
+        if let reason = Self.notTheFile(response: response, file: location, request: item.request) {
+            state.withLock { $0.unexpected[downloadTask.taskIdentifier] = reason }
+            return
+        }
+        // The temporary file goes when this returns: move it beside its place now. It's put in
+        // place, and the record marked finished, only if the record still wants this task's file.
         let destination = fileURL(for: item.request)
+        let staged = destination.deletingLastPathComponent()
+            .appendingPathComponent("." + destination.lastPathComponent + "." + UUID().uuidString + ".incoming")
         do {
             try DownloadStorage.prepare(folder: destination.deletingLastPathComponent())
-            let partial = destination.appendingPathExtension("incoming")
-            try? FileManager.default.removeItem(at: partial)
-            try FileManager.default.moveItem(at: location, to: partial)
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: partial, to: destination)
-            DownloadStorage.protectUntilFirstUnlock(destination)
-            DownloadStorage.excludeFromBackup(destination)
+            try FileManager.default.moveItem(at: location, to: staged)
         } catch {
             _ = state.withLock { $0.stopping.insert(downloadTask.taskIdentifier) }
             fail(id, .file(error.localizedDescription))
             return
         }
-        let size = DownloadStorage.size(of: destination)
-        ledger.removeResumeData(id)
-        let finished = mark(id) { item in
-            item.state = .finished
-            item.bytesWritten = size
-            item.bytesExpected = size
-            item.failure = nil
-            item.attempts = 0
-            item.refreshes = 0
-            item.resumable = false
-            item.finishedAt = Date()
-            item.validator = response.flatMap(Self.validator)
-        }
-        state.withLock { s in
+        DownloadStorage.protectUntilFirstUnlock(staged)
+        DownloadStorage.excludeFromBackup(staged)
+        let size = DownloadStorage.size(of: staged)
+        let validator = response.flatMap(Self.validator)
+        let outcome: FinishOutcome = state.withLock { s in
+            // Cancelled, paused into a new task, or replaced since: this file isn't wanted.
+            guard !s.dead, var current = s.items[id], current.state == .running,
+                  s.tasks[id] == nil || s.tasks[id] === downloadTask else { return .discard }
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
+                try FileManager.default.moveItem(at: staged, to: destination)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+            current.state = .finished
+            current.bytesWritten = size
+            current.bytesExpected = size
+            current.failure = nil
+            current.attempts = 0
+            current.refreshes = 0
+            current.failures = 0
+            current.resumable = false
+            current.finishedAt = Date()
+            current.updatedAt = Date()
+            current.validator = validator
+            s.items[id] = current
+            s.generation += 1
             s.stopping.insert(downloadTask.taskIdentifier)
             if s.tasks[id] === downloadTask { s.tasks[id] = nil }
             s.lastProgress[id] = nil
+            s.floors[id] = nil
+            return .finished(current)
         }
-        if let finished { continuation.yield(.finished(finished, file: destination)) }
+        switch outcome {
+        case .discard:
+            try? FileManager.default.removeItem(at: staged)
+        case .failed(let message):
+            try? FileManager.default.removeItem(at: staged)
+            _ = state.withLock { $0.stopping.insert(downloadTask.taskIdentifier) }
+            fail(id, .file(message))
+        case .finished(let finished):
+            ledger.removeResumeData(id)
+            persist()
+            continuation.yield(.finished(finished, file: destination))
+        }
+    }
+
+    private enum FinishOutcome {
+        case finished(DownloadItem)
+        case discard
+        case failed(String)
+    }
+
+    /// Why a 2xx body isn't the file, or nil when it is (see the notes at the top).
+    static func notTheFile(response: HTTPURLResponse?, file: URL, request: DownloadRequest) -> String? {
+        if !request.acceptsHTML, response?.mimeType?.lowercased() == "text/html" {
+            return "A web page came instead of the file"
+        }
+        if (response?.expectedContentLength ?? -1) < 0, let expected = request.expectedBytes, expected > 0 {
+            let size = DownloadStorage.size(of: file)
+            // A little leeway for a size recorded slightly differently; a cut-off body or a page
+            // is far outside it.
+            if abs(size - expected) > max(4096, expected / 200) {
+                return "\(size) bytes came of the \(expected) expected, with no length to say that was all"
+            }
+        }
+        return nil
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        state.withLock { $0.eventsDrained = false }
         settle(task, error: error)
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         let completion = state.withLock { s -> (@Sendable () -> Void)? in
             defer { s.backgroundCompletion = nil }
+            s.eventsDrained = s.backgroundCompletion == nil
             return s.backgroundCompletion
         }
         guard let completion else { return }
         DispatchQueue.main.async { completion() }
+    }
+}
+
+/// What `restore()` does with the tasks a session still has (pure, for tests).
+struct ReconnectPlan: Equatable {
+    struct Snapshot: Equatable {
+        var identifier: Int
+        var id: String?
+        var state: URLSessionTask.State
+        var download: Bool
+    }
+
+    /// Running tasks taken back, by download id.
+    var attach: [String: Int] = [:]
+    /// Finished while the app was gone: their events are on their way, so they aren't started again yet.
+    var finishing: [String] = []
+    /// Running records with no task: started again.
+    var restart: [String] = []
+    /// Tasks with no running record (or a second task for one): cancelled.
+    var orphans: [Int] = []
+
+    /// `running`: the ids of running records; `attached`: ids that already have a task;
+    /// `keepOrphans`: the records couldn't be read, so tasks without one are left alone.
+    static func make(tasks: [Snapshot], running: Set<String>, attached: Set<String>, keepOrphans: Bool) -> ReconnectPlan {
+        var plan = ReconnectPlan()
+        var live = Set<String>()
+        for task in tasks {
+            if task.state == .completed, let id = task.id, running.contains(id), !live.contains(id) {
+                live.insert(id)
+                plan.finishing.append(id)
+                continue
+            }
+            guard task.download, let id = task.id, running.contains(id), !live.contains(id),
+                  task.state == .running || task.state == .suspended else {
+                if task.state != .completed && task.state != .canceling && !keepOrphans { plan.orphans.append(task.identifier) }
+                continue
+            }
+            live.insert(id)
+            plan.attach[id] = task.identifier
+        }
+        plan.restart = running.filter { !live.contains($0) && !attached.contains($0) }.sorted()
+        return plan
     }
 }

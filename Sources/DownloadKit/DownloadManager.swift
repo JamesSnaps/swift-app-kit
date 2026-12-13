@@ -105,6 +105,10 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         /// The HTTP status of a task whose body wasn't kept, for its completion to act on.
         var refused: [Int: Int] = [:]
         var lastProgress: [String: Date] = [:]
+        /// The most bytes a download had reached when it last failed. Only bytes past it reset the
+        /// failure count, so a server that keeps dropping a download it can't resume (no
+        /// validators) is given up on after `retryLimit`, not retried for ever.
+        var floors: [String: Int64] = [:]
         var backgroundCompletion: (@Sendable () -> Void)?
         /// `restore()` has reconnected to the session's tasks: until then, `start` only records,
         /// so a task iOS kept isn't started a second time.
@@ -323,9 +327,17 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         let tasks = await session.allTasks
         var restart: [String] = []
         var orphans: [URLSessionTask] = []
+        var finishing: [String] = []
         state.withLock { s in
             var live = Set<String>()
             for task in tasks {
+                // Finished while the app was gone: its events are on their way. Give them a
+                // moment rather than downloading the file again.
+                if task.state == .completed, let id = task.taskDescription, s.items[id]?.state == .running {
+                    live.insert(id)
+                    finishing.append(id)
+                    continue
+                }
                 guard let download = task as? URLSessionDownloadTask, let id = task.taskDescription,
                       s.items[id]?.state == .running, !live.contains(id),
                       task.state == .running || task.state == .suspended else {
@@ -344,6 +356,15 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         }
         for task in orphans { task.cancel() }
         for id in restart { launch(id, resumed: true) }
+        if !finishing.isEmpty {
+            // If those events never come, start the records again.
+            Task {
+                try? await Task.sleep(for: .seconds(10))
+                for id in finishing where self.state.withLock({ $0.items[id]?.state == .running && $0.tasks[id] == nil }) {
+                    self.launch(id, resumed: true)
+                }
+            }
+        }
     }
 
     /// From the app delegate's `application(_:handleEventsForBackgroundURLSession:completionHandler:)`.
@@ -465,6 +486,9 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
         }
         guard let error else { return }
         let nsError = error as NSError
+        state.withLock { s in
+            if let reached = s.items[id]?.bytesWritten { s.floors[id] = max(s.floors[id] ?? 0, reached) }
+        }
         if let data = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
             ledger.saveResumeData(data, for: id)
             mark(id) { $0.resumable = true }
@@ -477,6 +501,9 @@ public final class DownloadManager: NSObject, @unchecked Sendable {
     }
 
     private func retry(_ id: String, failure: DownloadFailure, fresh: Bool) {
+        state.withLock { s in
+            if let reached = s.items[id]?.bytesWritten { s.floors[id] = max(s.floors[id] ?? 0, reached) }
+        }
         guard let item = mark(id, { $0.attempts += 1; if fresh { $0.resumable = false; $0.bytesWritten = 0 } }) else { return }
         guard item.attempts <= configuration.retryLimit else { return fail(id, failure) }
         // A short wait, longer each time: an outage shouldn't be hammered.
@@ -524,8 +551,12 @@ extension DownloadManager: URLSessionDownloadDelegate {
             // A resumed task counts from where it carried on: its totals include the earlier bytes.
             item.bytesWritten = totalBytesWritten
             if totalBytesExpectedToWrite > 0 { item.bytesExpected = totalBytesExpectedToWrite }
-            // Bytes of the file, not of an error page, mean the connection is working again.
-            if let status = (downloadTask.response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) { item.attempts = 0 }
+            // Bytes of the file past where it last failed (not an error page, not the same
+            // bytes again from the start) mean it's getting somewhere again.
+            if let status = (downloadTask.response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
+               totalBytesWritten > (s.floors[id] ?? -1) {
+                item.attempts = 0
+            }
             s.items[id] = item
             if let last = s.lastProgress[id], now.timeIntervalSince(last) < configuration.progressInterval { return nil }
             s.lastProgress[id] = now

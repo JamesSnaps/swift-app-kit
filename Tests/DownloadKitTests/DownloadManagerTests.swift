@@ -251,6 +251,22 @@ import Testing
         downloads.invalidate()
     }
 
+    @Test func aDownloadThatCantBeResumedAndKeepsDroppingStopsAtTheLimit() async throws {
+        let f = try await fixture()
+        defer { f.cleanUp() }
+        f.server.serve("/plain", Self.bytes(300_000))
+        f.server.withoutValidators("/plain")
+        f.server.dropUnranged("/plain", after: 100_000)
+        let downloads = f.manager(retryLimit: 2)
+        let events = Events(downloads)
+        await downloads.restore()
+        downloads.start(DownloadRequest(id: "plain", url: f.server.url("/plain"), destination: "plain.bin"))
+        try await wait("the failure") { events.failed("plain") != nil }
+        #expect(f.server.requests(for: "/plain").count == 3, "the same bytes again from the start aren't progress")
+        if case .network = events.failed("plain")?.failure {} else { Issue.record("expected a network failure") }
+        downloads.invalidate()
+    }
+
     // MARK: Relaunching
 
     @Test func aRelaunchedAppFinishesWhatTheLastOneStarted() async throws {

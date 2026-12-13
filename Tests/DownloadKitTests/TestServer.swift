@@ -29,6 +29,8 @@ final class TestServer: @unchecked Sendable {
     private var errors: [String: [Int]] = [:]
     /// Per path: the `ticket` query value the path needs (403 otherwise).
     private var tickets: [String: String] = [:]
+    /// Paths answered without ETag or Last-Modified, so URLSession can't resume them.
+    private var unvalidated: Set<String> = []
     /// Send bodies in pieces of this size, with this pause between them.
     private var pacing: (bytes: Int, pause: TimeInterval)?
 
@@ -70,6 +72,7 @@ final class TestServer: @unchecked Sendable {
     func serve(_ path: String, _ data: Data) { lock.withLock { files[path] = data } }
     func dropNext(_ path: String, after bytes: Int) { lock.withLock { drops[path, default: []].append(bytes) } }
     func dropUnranged(_ path: String, after bytes: Int) { lock.withLock { dropsUnranged[path] = bytes } }
+    func withoutValidators(_ path: String) { lock.withLock { _ = unvalidated.insert(path) } }
     func failNext(_ path: String, status: Int) { lock.withLock { errors[path, default: []].append(status) } }
     func requireTicket(_ path: String, _ ticket: String) { lock.withLock { tickets[path] = ticket } }
     func pace(bytes: Int, pause: TimeInterval) { lock.withLock { pacing = (bytes, pause) } }
@@ -115,11 +118,12 @@ final class TestServer: @unchecked Sendable {
             headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
         let seenNow = Seen(path: path, query: query, range: headers["range"], ifRange: headers["if-range"])
-        let (file, drop, error, ticket, pacing) = lock.withLock { () -> (Data?, Int?, Int?, String?, (bytes: Int, pause: TimeInterval)?) in
+        let (file, drop, error, ticket, pacing, validated) = lock.withLock {
+            () -> (Data?, Int?, Int?, String?, (bytes: Int, pause: TimeInterval)?, Bool) in
             seen.append(seenNow)
             let drop = drops[path]?.isEmpty == false ? drops[path]!.removeFirst() : headers["range"] == nil ? dropsUnranged[path] : nil
             let error = errors[path]?.isEmpty == false ? errors[path]!.removeFirst() : nil
-            return (files[path], drop, error, tickets[path], self.pacing)
+            return (files[path], drop, error, tickets[path], self.pacing, !unvalidated.contains(path))
         }
         if let ticket, query["ticket"] != ticket { return send(status: 403, json: #"{"error":"This link has expired."}"#, on: connection) }
         if let error { return send(status: error, json: #"{"error":"Something went wrong."}"#, on: connection) }
@@ -145,7 +149,7 @@ final class TestServer: @unchecked Sendable {
         }
         var response = "HTTP/1.1 \(status) \(status == 206 ? "Partial Content" : "OK")\r\n"
         response += "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
-        response += "ETag: \(etag)\r\nLast-Modified: \(lastModified)\r\n"
+        if validated { response += "ETag: \(etag)\r\nLast-Modified: \(lastModified)\r\n" }
         response += "Content-Length: \(end - start + 1)\r\n"
         if status == 206 { response += "Content-Range: bytes \(start)-\(end)/\(file.count)\r\n" }
         response += "Connection: close\r\n\r\n"

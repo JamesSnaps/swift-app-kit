@@ -126,3 +126,101 @@ final class StubAuthelia: URLProtocol {
         #expect(try store.load() == nil)
     }
 }
+
+/// A one-way gate for tests: closed until `open()`. `wait` blocks a thread, so
+/// it's only for synchronous code (a stub's handler, a held actor); async code
+/// uses `opened()`, which doesn't block.
+final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private let semaphore = DispatchSemaphore(value: 0)
+
+    func open() {
+        let first = lock.withLock { () -> Bool in
+            defer { isOpen = true }
+            return !isOpen
+        }
+        if first { semaphore.signal() }
+    }
+
+    /// Blocks until open (true), or gives up after `seconds` (false).
+    func wait(seconds: Double = 10) -> Bool {
+        guard semaphore.wait(timeout: .now() + seconds) == .success else { return false }
+        semaphore.signal()  // let any other waiter through too
+        return true
+    }
+
+    /// Waits without blocking a thread until open, or gives up after `seconds`.
+    func opened(seconds: Double = 10) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !lock.withLock({ isOpen }) {
+            if Date() > deadline { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+}
+
+extension OIDCClient {
+    /// Keeps the client's actor busy until `release` opens. A reply that has
+    /// already arrived can't be read meanwhile, so a test can sign out between
+    /// the answer coming in and the refresh going on with it.
+    func hold(until release: Gate, held: Gate) {
+        held.open()
+        _ = release.wait()
+    }
+}
+
+@Suite struct AuthSessionSignOutTests {
+    /// Signing out while a refresh's answer is already in must not bring the
+    /// tokens back: not in the store (the next launch would start signed in as
+    /// the person who left), and not in memory.
+    @Test(.timeLimit(.minutes(1))) func signingOutAsARefreshAnswersKeepsItSignedOut() async throws {
+        let tokenRequested = Gate()   // the refresh has reached the token endpoint
+        let answer = Gate()           // let the token endpoint answer
+        let server = StubServer { request in
+            let path = request.url?.path ?? ""
+            if path == "/.well-known/openid-configuration" {
+                let issuer = "https://\(request.url!.host!)"
+                return .json(["issuer": issuer, "authorization_endpoint": "\(issuer)/api/oidc/authorization",
+                              "token_endpoint": "\(issuer)/api/oidc/token"])
+            }
+            if path == "/api/oidc/token" {
+                tokenRequested.open()
+                _ = answer.wait()
+                return .json(["access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 3600,
+                              "token_type": "Bearer"])
+            }
+            return .status(404)
+        }
+        let oidc = OIDCClient(config: OIDCConfig(issuer: server.issuer, clientId: "test",
+                                                 redirectURI: "example://auth/callback"),
+                              session: server.session)
+        // Expiring in 30 s, so the next request refreshes.
+        let expiring = TokenSet(accessToken: "access-old", refreshToken: "refresh-old",
+                                expiresAt: Int((Date().timeIntervalSince1970 + 30) * 1000))
+        let store = InMemoryTokenStore(expiring)
+        let auth = AuthSession(oidc: oidc, store: store)
+
+        let request = Task { try await auth.accessToken() }
+        #expect(await tokenRequested.opened(), "the refresh reached the token endpoint")
+
+        // Hold the client's actor, then let the answer in: the reply arrives, but
+        // the refresh can't go on with it until the hold ends.
+        let held = Gate(), release = Gate()
+        let holding = Task { await oidc.hold(until: release, held: held) }
+        #expect(await held.opened())
+        answer.open()
+        try await Task.sleep(for: .milliseconds(300))  // the reply lands while the actor is held
+
+        try await auth.signOut()
+        release.open()
+        await holding.value
+
+        let answered = try? await request.value
+        #expect(answered == nil, "the request in flight doesn't get the signed-out person's token")
+        #expect(try store.load() == nil, "the store stays empty")
+        #expect(try await auth.accessToken() == nil, "the session stays signed out")
+        #expect(server.requests(to: "/api/oidc/token").count == 1)
+    }
+}

@@ -47,6 +47,7 @@ A Keychain item is found by its class, service, account and access group, and `T
 - Authelia rotates refresh tokens, so a spent refresh token is refused. `AuthSession` is an actor and runs one refresh at a time; requests that arrive meanwhile wait for it.
 - The app and its extensions are separate processes sharing the stored tokens. Before refreshing, the session reads the store, and if another process has saved a newer pair, it uses that pair. If the server says the refresh token was already used (`invalid_grant`), it waits up to a second for the pair the other process is saving, and signs out only if none arrives.
 - If a refresh fails some other way, it waits before asking again (15 s, doubling, at most 10 minutes), and requests fail straight away meanwhile. After three refusals in a row (the server answered, but not with tokens) it signs out. Being offline, a 429 or a 502 to 504 only waits.
+- Signing out while a refresh is on its way drops that refresh's answer: it isn't saved and isn't kept, so the person who signed out stays signed out (since 1.3.1).
 
 ## CacheKit
 

@@ -44,6 +44,10 @@ public actor AuthSession: TokenProvider {
     private var loaded = false
     private var refreshing: Task<TokenSet?, Error>?
     private var backoff = RefreshBackoff()
+    /// Counts sign-outs. A refresh notes it when it starts and drops its result
+    /// if it has changed: the answer to a refresh that was on its way when the
+    /// person signed out must not put their tokens back.
+    private var signOuts = 0
 
     public init(oidc: OIDCClient, store: any TokenStore, now: @escaping @Sendable () -> Date = { Date() }) {
         self.oidc = oidc
@@ -68,6 +72,7 @@ public actor AuthSession: TokenProvider {
 
     /// Forgets the tokens (signing out, or after a wipe).
     public func signOut() throws {
+        signOuts += 1
         refreshing?.cancel()
         refreshing = nil
         backoff.reset()
@@ -99,7 +104,11 @@ public actor AuthSession: TokenProvider {
     }
 
     private func refreshOnce() async throws -> TokenSet? {
-        if let refreshing { return try await refreshing.value }
+        if let refreshing {
+            let started = signOuts
+            let result = try await refreshing.value
+            return signOuts == started ? result : nil
+        }
         // Another process (the app, or one of its extensions) may have refreshed already.
         if let stored = try store.load(), stored != tokens {
             tokens = stored
@@ -113,13 +122,13 @@ public actor AuthSession: TokenProvider {
         if let error = backoff.waiting(at: now()) { throw error }
         let oidc = oidc
         let store = store
+        let started = signOuts
         // The whole outcome, recovery included, is the shared task's value, so
         // requests that joined it (refreshing) get the same tokens as this one.
         let task = Task<TokenSet?, Error> {
             do {
                 let fresh = try await oidc.refresh(refreshToken)
-                try store.save(fresh)
-                return fresh
+                return try self.save(fresh, unlessSignedOutSince: started) ? fresh : nil
             } catch OIDCError.invalidGrant {
                 // Refused because the other process spent this refresh token first?
                 // Then its new pair is (or is about to be) in the store: use that
@@ -132,6 +141,9 @@ public actor AuthSession: TokenProvider {
         let result: TokenSet?
         do {
             result = try await task.value
+            // Signed out while this was on its way: drop it, and leave the state
+            // to the sign-out (and to any sign-in since).
+            if signOuts != started { return nil }
         } catch {
             // Not invalid_grant (that ends in nil): wait before asking again,
             // and sign out after a few refusals (see RefreshBackoff).
@@ -148,6 +160,15 @@ public actor AuthSession: TokenProvider {
         tokens = result
         backoff.reset()
         return result
+    }
+
+    /// Saves a refreshed pair, unless the person signed out after the refresh
+    /// started. The check and the save run together on the actor, so a sign-out
+    /// can't land between them.
+    private func save(_ fresh: TokenSet, unlessSignedOutSince started: Int) throws -> Bool {
+        guard signOuts == started else { return false }
+        try store.save(fresh)
+        return true
     }
 
     /// A pair another process saved in place of `spent`, allowing it a moment

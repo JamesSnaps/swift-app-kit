@@ -1,6 +1,6 @@
 # swift-app-kit
 
-Plumbing shared by a family of small iOS apps, so it's written and fixed once instead of copied into each app. It has two libraries, `AutheliaKit` for signing in and `CacheKit` for keeping the server's pictures on the phone, and one script, `scripts/testflight.sh`, for sending a build to TestFlight.
+Plumbing shared by a family of small iOS apps, so it's written and fixed once instead of copied into each app. It has three libraries, `AutheliaKit` for signing in, `CacheKit` for keeping the server's pictures on the phone and `DownloadKit` for background downloads, and one script, `scripts/testflight.sh`, for sending a build to TestFlight.
 
 ## AutheliaKit
 
@@ -69,6 +69,53 @@ await images.removeAll()                                      // signing out
 
 It doesn't cache the server's JSON. That stays in each app, because what an app needs from it differs too much: one keeps a SQLite database shared with its extensions and an outbox of changes made offline, another only the last copy of a few documents.
 
+## DownloadKit
+
+`DownloadManager` downloads files in a background `URLSession`, so they carry on while the app is suspended or closed, and puts each one where the app asked. It knows nothing about what the files are: the app gives each download an id, a URL, a destination and its own notes.
+
+- One session per manager. It's a background session with `sessionSendsLaunchEvents` on and `isDiscretionary` off, since a discretionary download can wait for hours. The app chooses the identifier, the shared container and the network rules. Each request can also forbid expensive networks (cellular, a hotspot), Low Data Mode or cellular altogether (`allowsCellularAccess: false`, the strict one), because a background session's configuration is fixed once it's made. That's how an "only on Wi‑Fi" switch, or a "start it anyway" tap, works.
+- One task per file, and the task's `taskDescription` is the download's id. Every record is kept on disk, and a finished task is matched to its record by that id, never by anything in memory. So an app relaunched in the background, before any screen exists, still puts the file in the right place. The file is moved before `didFinishDownloadingTo` returns, because iOS deletes the temporary file afterwards. It's moved beside its place first, then put in place and its record marked finished in one step, and only if the record still wants that task's file: a pause or cancel racing the finish never leaves a file with no record, or a finished file marked paused. Destinations are relative to the manager's files folder, so they survive an update moving the app's container.
+- A response that isn't 2xx is never kept as the file. A 401, 403 or 410 asks the app for a fresh URL (signed links expire) and starts that file again, because resume data would ask with the old URL. Other refusals (a 416, a 5xx) are retried a few times, with a short back-off, from the beginning: once an error page has answered a resumed request, the partial file its resume data points at has gone.
+- A 2xx that isn't the file isn't kept either: a `text/html` page (a sign-in page after a redirect) unless the request sets `acceptsHTML`, or, when the answer has no Content-Length, a body whose size isn't the request's `expectedBytes`. With a Content-Length, URLSession has checked the body against it, and what came is trusted.
+- A download that stops as failed counts it in `failures` (cleared when it finishes), for an app that tries failed downloads again later with a back-off of its own.
+- A dropped connection keeps the resume data URLSession gives and carries on from there. The server must send `ETag` or `Last-Modified` and accept byte ranges. Pausing keeps resume data too.
+- At launch the manager reconnects to the tasks iOS kept. A record whose task has gone, because the app was force-quit or the session is new, is started again from its resume data. A task with no record is cancelled, unless the records file couldn't be read: then it's kept aside (`<identifier>.damaged.json`) and nothing is cancelled. Records written by older or newer versions still read.
+- The records are written in the order they changed, so an older snapshot never lands on disk after a newer one.
+- `events` is an `AsyncStream` of progress, finished, paused, resumed, failed and removed. Up to 2000 wait for a listener; past that the oldest go, whatever they are. Everything in it is also in `items()`, so an app that wasn't listening, or fell behind, loses nothing by reading them again. The stream finishes when the manager is invalidated.
+
+`DownloadStorage` and `StorageBudget` do the accounting for a download limit. They give the size of a file or folder, usage by folder, and the free space for things the person asked for (`volumeAvailableCapacityForImportantUsage`). They also make folders that stay out of backups and can be read after the first unlock, and work out how many bytes have to go before a new download fits under a limit while leaving some space free on the device. Which files go is the app's choice.
+
+```swift
+import DownloadKit
+
+let downloads = DownloadManager(
+    configuration: .init(identifier: "com.example.myapp.downloads", sharedContainerIdentifier: nil),
+    filesDirectory: support.appendingPathComponent("Downloads"),
+    stateDirectory: support.appendingPathComponent("DownloadState"),
+    refreshURL: { item in await api.freshLink(for: item.request.userInfo) })   // nil: let it fail
+
+Task { for await event in downloads.events { … } }
+downloads.start(DownloadRequest(id: "book-12/1", url: signedURL, destination: "book-12/1.mp3",
+                                expectedBytes: 41_000_000, group: "book-12",
+                                allowsExpensiveNetworkAccess: false))
+await downloads.pause("book-12/1"); downloads.resume("book-12/1"); downloads.cancel(group: "book-12")
+
+let budget = StorageBudget(limit: 5_000_000_000, reserve: 1_000_000_000)
+let toFree = budget.bytesToFree(used: DownloadStorage.size(of: folder), adding: 400_000_000,
+                                available: DownloadStorage.availableCapacity(for: folder))
+```
+
+The app delegate passes the session's launch events on, and the manager calls the handler once they're all delivered:
+
+```swift
+func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                 completionHandler: @escaping () -> Void) {
+    _ = downloads.handleEvents(forBackgroundURLSession: identifier, completionHandler: completionHandler)
+}
+```
+
+Make the managers when the app starts, not when a screen first needs one. iOS may relaunch the app in the background only to deliver a finished download.
+
 ## scripts/testflight.sh
 
 Archives an app's Release build and uploads it to App Store Connect for TestFlight. It's a POSIX shell script for macOS with Xcode, and it holds nothing about any app: each app passes its scheme, its project and the name of its key file.
@@ -127,7 +174,7 @@ cd TestHost && xcodegen generate && xcodebuild test -project KeychainTestHost.xc
   -scheme KeychainTestHost -destination "platform=iOS Simulator,name=iPhone 17 Pro"
 ```
 
-CacheKit's tests run with `swift test` and on the simulator. AutheliaKit's tests are the apps' own, merged (the API-client ones run through a minimal client in `Stubs.swift`), plus a check that twenty requests for an expired token cause one refresh. `TokenStoreTests` is new: it pins the stored format and the Keychain behaviour above, including a real shared group.
+CacheKit's tests run with `swift test` and on the simulator. DownloadKit's tests run against a small HTTP server on 127.0.0.1 inside the test process (`TestServer`), which answers byte ranges and `If-Range` as a static file server does and can misbehave on purpose. An ordinary session stands in for the background one, since a test process can't be relaunched by iOS. They check that a file lands where it was asked to, that a dropped connection carries on with a `Range` request from URLSession's own resume data, that pausing keeps what came, that an expired link gets a fresh one and an error page is never kept, that retries stop, and that a second manager over the same records (the app relaunched) finishes what the first started. What only a phone can show (a download finishing while the app is suspended or killed, and iOS relaunching it) is for each app to try on a device. AutheliaKit's tests are the apps' own, merged (the API-client ones run through a minimal client in `Stubs.swift`), plus a check that twenty requests for an expired token cause one refresh. `TokenStoreTests` is new: it pins the stored format and the Keychain behaviour above, including a real shared group.
 
 The Keychain tests need a process that may use the Keychain. A package's test bundle on the simulator has no entitlements, and `swift test` on macOS would use the login keychain, which can stop to ask for a password. So they're skipped there, and say why. `TestHost` is a do-nothing app that hosts them on the simulator, entitled to a second, shared group so the shared-group path runs for real. CI runs all three, on GitHub-hosted macOS runners only, and checks `scripts/` with ShellCheck and a dry run of `testflight.sh`'s options on Linux.
 

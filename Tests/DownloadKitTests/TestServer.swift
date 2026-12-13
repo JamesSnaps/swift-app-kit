@@ -33,8 +33,17 @@ final class TestServer: @unchecked Sendable {
     private var unvalidated: Set<String> = []
     /// Send bodies in pieces of this size, with this pause between them.
     private var pacing: (bytes: Int, pause: TimeInterval)?
+    /// Paths that ignore `Range` and always answer 200 with the whole file. `honest`: they also
+    /// leave out `Accept-Ranges` (as a server that can't do ranges should); otherwise they claim
+    /// `Accept-Ranges: bytes` and still ignore it.
+    private var rangeless: [String: Bool] = [:]
+    /// Paths answered without `Content-Length`, the body ending when the connection closes.
+    private var unsized: Set<String> = []
+    /// Per path: claim this Content-Length (and send only that many bytes), whatever the file's size.
+    private var claimedLength: [String: Int] = [:]
+    private var currentETag = "\"v1-5f3a\""
 
-    let etag = "\"v1-5f3a\""
+    var etag: String { lock.withLock { currentETag } }
     let lastModified = "Sun, 13 Dec 2026 12:29:15 GMT"
 
     private let listener: NWListener
@@ -77,6 +86,11 @@ final class TestServer: @unchecked Sendable {
     func requireTicket(_ path: String, _ ticket: String) { lock.withLock { tickets[path] = ticket } }
     func pace(bytes: Int, pause: TimeInterval) { lock.withLock { pacing = (bytes, pause) } }
     func noPacing() { lock.withLock { pacing = nil } }
+    func ignoreRanges(_ path: String, honest: Bool) { lock.withLock { rangeless[path] = honest } }
+    func withoutLength(_ path: String) { lock.withLock { _ = unsized.insert(path) } }
+    func claimLength(_ path: String, _ bytes: Int) { lock.withLock { claimedLength[path] = bytes } }
+    /// Replaces a file with a new version: a new ETag, as a static server gives a changed file.
+    func replace(_ path: String, _ data: Data, etag: String) { lock.withLock { files[path] = data; currentETag = etag } }
 
     var requests: [Seen] { lock.withLock { seen } }
     func requests(for path: String) -> [Seen] { requests.filter { $0.path == path } }
@@ -125,6 +139,7 @@ final class TestServer: @unchecked Sendable {
             let error = errors[path]?.isEmpty == false ? errors[path]!.removeFirst() : nil
             return (files[path], drop, error, tickets[path], self.pacing, !unvalidated.contains(path))
         }
+        let (etag, honestRangeless, unsizedBody, claimed) = lock.withLock { (currentETag, rangeless[path], unsized.contains(path), claimedLength[path]) }
         if let ticket, query["ticket"] != ticket { return send(status: 403, json: #"{"error":"This link has expired."}"#, on: connection) }
         if let error { return send(status: error, json: #"{"error":"Something went wrong."}"#, on: connection) }
         guard let file else { return send(status: 404, json: #"{"error":"Not found"}"#, on: connection) }
@@ -134,7 +149,7 @@ final class TestServer: @unchecked Sendable {
         var end = file.count - 1
         let ifRange = headers["if-range"]
         let fresh = ifRange == nil || ifRange == etag || ifRange == lastModified
-        if fresh, let range = headers["range"], let match = range.firstMatch(of: /^bytes=(\d*)-(\d*)$/) {
+        if fresh, honestRangeless == nil, let range = headers["range"], let match = range.firstMatch(of: /^bytes=(\d*)-(\d*)$/) {
             if let first = Int(match.1) {
                 start = first
                 if let last = Int(match.2) { end = min(last, file.count - 1) }
@@ -148,13 +163,19 @@ final class TestServer: @unchecked Sendable {
             status = 206
         }
         var response = "HTTP/1.1 \(status) \(status == 206 ? "Partial Content" : "OK")\r\n"
-        response += "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
+        response += "Content-Type: application/octet-stream\r\n"
+        response += honestRangeless == true ? "Accept-Ranges: none\r\n" : "Accept-Ranges: bytes\r\n"
         if validated { response += "ETag: \(etag)\r\nLast-Modified: \(lastModified)\r\n" }
-        response += "Content-Length: \(end - start + 1)\r\n"
+        if let claimed {
+            response += "Content-Length: \(claimed)\r\n"
+        } else if !unsizedBody {
+            response += "Content-Length: \(end - start + 1)\r\n"
+        }
         if status == 206 { response += "Content-Range: bytes \(start)-\(end)/\(file.count)\r\n" }
         response += "Connection: close\r\n\r\n"
         var body = file.subdata(in: start..<(end + 1))
         if let drop { body = body.prefix(drop) }
+        if let claimed { body = body.prefix(claimed) }
         send(raw: response, body: body, on: connection, pacing: pacing, cut: drop != nil)
     }
 

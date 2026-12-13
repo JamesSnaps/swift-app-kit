@@ -46,7 +46,20 @@ jobs:
       # The Keychain tests skip here: a package test bundle has no entitlements.
       - name: Tests on the iOS simulator
         run: |
-          xcodebuild test -scheme swift-app-kit-Package -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet
+          xcodebuild test -scheme swift-app-kit-Package -destination "platform=iOS Simulator,id=$SIMULATOR" -quiet \
+            -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult"
+
+      # -quiet names a failing test but not why: print each failure's messages from the results.
+      - name: Why the iOS tests failed
+        if: failure()
+        run: |
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/ios-tests.xcresult" | python3 -c '
+          import json, sys
+          def walk(node, path):
+              name = node.get("name", "")
+              if node.get("nodeType") == "Failure Message": print(" / ".join(path), "::", name)
+              for child in node.get("children", []): walk(child, path + [name] if node.get("nodeType") == "Test Case" else path)
+          for node in json.load(sys.stdin).get("testNodes", []): walk(node, [])'
 
       # The Keychain tests, hosted in a small app that can use the Keychain.
       - name: Keychain tests in the test host

@@ -130,7 +130,8 @@ import Testing
         defer { f.cleanUp() }
         let data = Self.bytes(600_000, seed: 3)
         f.server.serve("/big.m4b", data)
-        f.server.dropNext("/big.m4b", after: 250_000)
+        // Every request from the start is cut: only carrying on from resume data gets the file.
+        f.server.dropUnranged("/big.m4b", after: 250_000)
         let downloads = f.manager()
         let events = Events(downloads)
         await downloads.restore()
@@ -138,10 +139,10 @@ import Testing
         try await wait("the file") { events.finished("big") }
         #expect(try Data(contentsOf: f.files.appendingPathComponent("big.m4b")) == data)
         let asked = f.server.requests(for: "/big.m4b")
-        #expect(asked.count == 2)
+        #expect(asked.count >= 2, "\(asked.map { $0.range ?? "whole" })")
         #expect(asked[0].range == nil)
         // URLSession's own resume data asked for the rest, checked against the ETag.
-        let range = try #require(asked.last?.range)
+        let range = try #require(asked.last?.range, "\(asked.map { $0.range ?? "whole" })")
         let from = Int(range.replacingOccurrences(of: "bytes=", with: "").split(separator: "-").first ?? "") ?? 0
         #expect(from > 0 && from <= 250_000, "resumed at \(range)")
         #expect(asked.last?.ifRange == f.server.etag || asked.last?.ifRange == f.server.lastModified)

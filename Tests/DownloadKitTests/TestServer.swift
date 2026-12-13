@@ -21,6 +21,10 @@ final class TestServer: @unchecked Sendable {
     private var seen: [Seen] = []
     /// Per path, for the next requests in turn: cut the connection after this many body bytes.
     private var drops: [String: [Int]] = [:]
+    /// Per path: cut every request that doesn't ask for a range after this many body bytes, so
+    /// only a resumed download (a Range request from resume data) gets the whole file. Some OS
+    /// versions retry a dropped GET from the start by themselves before reporting the error.
+    private var dropsUnranged: [String: Int] = [:]
     /// Per path, for the next requests in turn: answer this status with a small JSON body.
     private var errors: [String: [Int]] = [:]
     /// Per path: the `ticket` query value the path needs (403 otherwise).
@@ -65,6 +69,7 @@ final class TestServer: @unchecked Sendable {
 
     func serve(_ path: String, _ data: Data) { lock.withLock { files[path] = data } }
     func dropNext(_ path: String, after bytes: Int) { lock.withLock { drops[path, default: []].append(bytes) } }
+    func dropUnranged(_ path: String, after bytes: Int) { lock.withLock { dropsUnranged[path] = bytes } }
     func failNext(_ path: String, status: Int) { lock.withLock { errors[path, default: []].append(status) } }
     func requireTicket(_ path: String, _ ticket: String) { lock.withLock { tickets[path] = ticket } }
     func pace(bytes: Int, pause: TimeInterval) { lock.withLock { pacing = (bytes, pause) } }
@@ -112,7 +117,7 @@ final class TestServer: @unchecked Sendable {
         let seenNow = Seen(path: path, query: query, range: headers["range"], ifRange: headers["if-range"])
         let (file, drop, error, ticket, pacing) = lock.withLock { () -> (Data?, Int?, Int?, String?, (bytes: Int, pause: TimeInterval)?) in
             seen.append(seenNow)
-            let drop = drops[path]?.isEmpty == false ? drops[path]!.removeFirst() : nil
+            let drop = drops[path]?.isEmpty == false ? drops[path]!.removeFirst() : headers["range"] == nil ? dropsUnranged[path] : nil
             let error = errors[path]?.isEmpty == false ? errors[path]!.removeFirst() : nil
             return (files[path], drop, error, tickets[path], self.pacing)
         }

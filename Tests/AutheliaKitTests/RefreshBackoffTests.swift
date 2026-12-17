@@ -270,6 +270,40 @@ import Testing
         #expect(try await auth.isSignedIn)
     }
 
+    @Test func aDayOfflineThenOneServerErrorStaysSignedIn() async throws {
+        let store = InMemoryTokenStore(expired)
+        let clock = Clock(start)
+        let auth = session(answering: RefusingAuthelia.offline, "", clock: clock, store: store)
+        // Offline for 25 hours, trying every 10 minutes or so.
+        while clock.now < start.addingTimeInterval(25 * 60 * 60) {
+            await #expect(throws: (any Error).self) { try await auth.accessToken() }
+            clock.now = clock.now.addingTimeInterval(RefreshBackoff.longestWait + 1)
+        }
+        // Back online, and Authelia is restarting.
+        RefusingAuthelia.then(502, "bad gateway")
+        await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+        #expect(try await auth.isSignedIn)
+        #expect(try store.load()?.refreshToken == "r0")
+    }
+
+    @Test func aFewServerErrorsSpreadOverADayStaySignedIn() async throws {
+        let store = InMemoryTokenStore(expired)
+        let clock = Clock(start)
+        let auth = session(answering: 500, #"{"error":"server_error"}"#, clock: clock, store: store)
+        // Nine answered failures over 30 hours (the phone was mostly asleep).
+        for n in 0..<(RefreshBackoff.answeredFailuresBeforeSignOut - 1) {
+            clock.now = start.addingTimeInterval(Double(n) * 30 * 60 * 60 / 8)
+            await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+            #expect(RefusingAuthelia.tokenRequests == n + 1)
+        }
+        #expect(clock.now.timeIntervalSince(start) > RefreshBackoff.longestFailingSpell)
+        #expect(try await auth.isSignedIn)
+        // The tenth, still more than a day on, signs out.
+        clock.now = clock.now.addingTimeInterval(RefreshBackoff.longestWait + 1)
+        #expect(try await auth.accessToken() == nil)
+        #expect(try store.load() == nil)
+    }
+
     @Test func notReachingAutheliaOnlyWaits() async throws {
         let store = InMemoryTokenStore(expired)
         let clock = Clock(start)

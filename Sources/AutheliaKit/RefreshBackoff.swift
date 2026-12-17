@@ -20,11 +20,13 @@
 // (OIDCClient hands it over in TokenEndpointFailure), never from the wording of
 // the message, so a plain-text or HTML page can't count.
 //
-// The second is a day without a good refresh while the server is answering:
-// the refreshes have kept failing for 24 hours since the first failure, and
-// the latest one got an answer (any HTTP status). That covers a sign-in the
-// server has stopped accepting but answers with server_error, as on 30 Nov,
-// so the app doesn't wait forever. Being offline never counts towards it.
+// The second is a day of the server answering with errors: no good refresh
+// for 24 hours since the first failure the server answered (any HTTP status),
+// at least 10 answered failures in that time, and the latest one answered
+// too. That covers a sign-in the server has stopped accepting but answers with
+// server_error, as on 30 Nov, so the app doesn't wait forever. Being offline
+// never counts towards it: a day offline followed by one 502 on reconnecting
+// doesn't sign out, and nor do a few failures spread over a day.
 //
 // Everything else only waits: any 5xx, server_error or temporarily_unavailable,
 // a 429, being offline, or an answer that isn't Authelia's JSON at all (a
@@ -37,8 +39,10 @@ struct RefreshBackoff: Sendable {
     static let refusalsBeforeSignOut = 3
     static let firstWait: TimeInterval = 15
     static let longestWait: TimeInterval = 600
-    /// Failing this long, with the server answering, signs out.
+    /// Failing this long, with the server answering, signs out...
     static let longestFailingSpell: TimeInterval = 24 * 60 * 60
+    /// ...once it has answered with an error at least this many times.
+    static let answeredFailuresBeforeSignOut = 10
 
     /// OAuth error codes (RFC 6749 5.2) that mean the sign-in or the client
     /// isn't accepted any more, so retrying won't help. invalid_grant isn't
@@ -50,7 +54,9 @@ struct RefreshBackoff: Sendable {
 
     private(set) var failures = 0
     private(set) var refusals = 0
-    private var firstFailure: Date?
+    private(set) var answeredFailures = 0
+    /// When the server first answered with an error since the last good refresh.
+    private var firstAnsweredFailure: Date?
     private var lastError: (any Error)?
     private var until: Date?
 
@@ -64,12 +70,17 @@ struct RefreshBackoff: Sendable {
     mutating func failed(_ error: any Error, at now: Date) -> Bool {
         failures += 1
         if Self.isRefusal(error) { refusals += 1 }
-        if firstFailure == nil { firstFailure = now }
+        let answered = Self.serverAnswered(error)
+        if answered {
+            answeredFailures += 1
+            if firstAnsweredFailure == nil { firstAnsweredFailure = now }
+        }
         lastError = TokenEndpointFailure.publicError(error)
         until = now.addingTimeInterval(min(Self.firstWait * pow(2, Double(failures - 1)), Self.longestWait))
         if refusals >= Self.refusalsBeforeSignOut { return true }
-        guard let firstFailure, Self.serverAnswered(error) else { return false }
-        return now.timeIntervalSince(firstFailure) >= Self.longestFailingSpell
+        guard answered, let firstAnsweredFailure, answeredFailures >= Self.answeredFailuresBeforeSignOut
+        else { return false }
+        return now.timeIntervalSince(firstAnsweredFailure) >= Self.longestFailingSpell
     }
 
     mutating func reset() { self = RefreshBackoff() }

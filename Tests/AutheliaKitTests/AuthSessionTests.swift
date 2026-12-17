@@ -223,4 +223,49 @@ extension OIDCClient {
         #expect(try await auth.accessToken() == nil, "the session stays signed out")
         #expect(server.requests(to: "/api/oidc/token").count == 1)
     }
+
+    /// A refresh that fails after the person signed out belongs to the session
+    /// that ended: it mustn't leave the session in backoff, or the next
+    /// sign-in would start out unable to refresh.
+    @Test(.timeLimit(.minutes(1))) func aRefreshFailingAfterSignOutLeavesNoBackoff() async throws {
+        let tokenRequested = Gate()
+        let answer = Gate()
+        let server = StubServer { request in
+            let path = request.url?.path ?? ""
+            if path == "/.well-known/openid-configuration" {
+                let issuer = "https://\(request.url!.host!)"
+                return .json(["issuer": issuer, "authorization_endpoint": "\(issuer)/api/oidc/authorization",
+                              "token_endpoint": "\(issuer)/api/oidc/token"])
+            }
+            if path == "/api/oidc/token" {
+                tokenRequested.open()
+                _ = answer.wait()
+                return .json(["error": "server_error", "error_description": "database"], status: 500)
+            }
+            return .status(404)
+        }
+        let oidc = OIDCClient(config: OIDCConfig(issuer: server.issuer, clientId: "test",
+                                                 redirectURI: "example://auth/callback"),
+                              session: server.session)
+        let expiring = TokenSet(accessToken: "access-old", refreshToken: "refresh-old",
+                                expiresAt: Int((Date().timeIntervalSince1970 + 30) * 1000))
+        let auth = AuthSession(oidc: oidc, store: InMemoryTokenStore(expiring))
+
+        let request = Task { try await auth.accessToken() }
+        #expect(await tokenRequested.opened(), "the refresh reached the token endpoint")
+
+        // Hold the client's actor so the failure can only land after the sign-out.
+        let held = Gate(), release = Gate()
+        let holding = Task { await oidc.hold(until: release, held: held) }
+        #expect(await held.opened())
+        answer.open()
+        try await Task.sleep(for: .milliseconds(300))
+
+        try await auth.signOut()
+        release.open()
+        await holding.value
+        _ = try? await request.value
+
+        #expect(await auth.backoffFailures == 0)
+    }
 }

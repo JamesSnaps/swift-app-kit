@@ -11,7 +11,9 @@
 // If a refresh is refused, the tokens are dropped and accessToken() answers
 // nil; the app's API client turns that into its own "signed out" error, keeps
 // local data, and asks the person to sign in again. A refresh that fails some
-// other way backs off first (RefreshBackoff).
+// other way backs off (RefreshBackoff). It signs out only if the server keeps
+// saying the sign-in isn't valid, or has answered with nothing but errors for
+// a day: a passing server error never signs anyone out.
 //
 // An app and its extensions (share sheet, widgets, notification service) can
 // use the same stored tokens through a shared Keychain group, so another
@@ -106,7 +108,12 @@ public actor AuthSession: TokenProvider {
     private func refreshOnce() async throws -> TokenSet? {
         if let refreshing {
             let started = signOuts
-            let result = try await refreshing.value
+            let result: TokenSet?
+            do {
+                result = try await refreshing.value
+            } catch {
+                throw TokenEndpointFailure.publicError(error)
+            }
             return signOuts == started ? result : nil
         }
         // Another process (the app, or one of its extensions) may have refreshed already.
@@ -127,7 +134,7 @@ public actor AuthSession: TokenProvider {
         // requests that joined it (refreshing) get the same tokens as this one.
         let task = Task<TokenSet?, Error> {
             do {
-                let fresh = try await oidc.refresh(refreshToken)
+                let fresh = try await oidc.refreshReportingCode(refreshToken)
                 return try self.save(fresh, unlessSignedOutSince: started) ? fresh : nil
             } catch OIDCError.invalidGrant {
                 // Refused because the other process spent this refresh token first?
@@ -145,13 +152,17 @@ public actor AuthSession: TokenProvider {
             // to the sign-out (and to any sign-in since).
             if signOuts != started { return nil }
         } catch {
+            // Signed out while this was on its way: the failure belongs to the
+            // session that ended, so it mustn't put the next one into backoff.
+            if signOuts != started { throw TokenEndpointFailure.publicError(error) }
             // Not invalid_grant (that ends in nil): wait before asking again,
-            // and sign out after a few refusals (see RefreshBackoff).
+            // and sign out only on a clear refusal or a day of server errors
+            // (see RefreshBackoff).
             if backoff.failed(error, at: now()) {
                 try signOut()
                 return nil
             }
-            throw error
+            throw TokenEndpointFailure.publicError(error)
         }
         guard let result else {
             try signOut()
@@ -161,6 +172,9 @@ public actor AuthSession: TokenProvider {
         backoff.reset()
         return result
     }
+
+    /// How many refreshes have failed since the last good one (for tests).
+    var backoffFailures: Int { backoff.failures }
 
     /// Saves a refreshed pair, unless the person signed out after the refresh
     /// started. The check and the save run together on the actor, so a sign-out

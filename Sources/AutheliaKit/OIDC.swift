@@ -81,6 +81,22 @@ public enum OIDCError: Error, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
+/// A token-endpoint answer that wasn't tokens, as AuthSession's backoff sees
+/// it: the public error, plus the OAuth error code when the body was JSON with
+/// a string `error` (nil for anything else, such as an HTML page or plain text).
+/// Internal: OIDCClient's public methods throw `error` alone, so OIDCError
+/// stays as it was.
+struct TokenEndpointFailure: Error {
+    var error: OIDCError
+    var status: Int
+    var code: String?
+
+    /// What callers outside the package see: the OIDCError inside, or the error as it was.
+    static func publicError(_ error: any Error) -> any Error {
+        (error as? TokenEndpointFailure)?.error ?? error
+    }
+}
+
 public actor OIDCClient {
     public let config: OIDCConfig
     let session: URLSession
@@ -151,16 +167,30 @@ public actor OIDCClient {
         if let error = value("error") { throw OIDCError.denied(value("error_description") ?? error) }
         guard value("state") == request.state else { throw OIDCError.stateMismatch }
         guard let code = value("code") else { throw OIDCError.noCode }
-        return try await token([
+        do {
+            return try await token([
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": request.redirectURI,
             "client_id": config.clientId,
             "code_verifier": request.verifier,
-        ], keeping: nil)
+            ], keeping: nil)
+        } catch {
+            throw TokenEndpointFailure.publicError(error)
+        }
     }
 
     public func refresh(_ refreshToken: String) async throws -> TokenSet {
+        do {
+            return try await refreshReportingCode(refreshToken)
+        } catch {
+            throw TokenEndpointFailure.publicError(error)
+        }
+    }
+
+    /// `refresh`, but a token-endpoint error arrives as TokenEndpointFailure,
+    /// so AuthSession's backoff can see the OAuth code.
+    func refreshReportingCode(_ refreshToken: String) async throws -> TokenSet {
         try await token([
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
@@ -168,6 +198,8 @@ public actor OIDCClient {
         ], keeping: refreshToken)
     }
 
+    /// Throws OIDCError.invalidGrant, TokenEndpointFailure for any other answer
+    /// that isn't tokens, or the network's own error.
     func token(_ form: [String: String], keeping oldRefresh: String?) async throws -> TokenSet {
         let (_, tokenURL) = try await discover()
         var r = URLRequest(url: tokenURL)
@@ -189,11 +221,12 @@ public actor OIDCClient {
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
         if let error = reply?.error {
             if error == "invalid_grant" { throw OIDCError.invalidGrant(reply?.error_description ?? error) }
-            // "code: description", so RefreshBackoff can tell a refusal from a server fault.
-            throw OIDCError.tokenEndpoint(status: status, error: reply?.error_description.map { "\(error): \($0)" } ?? error)
+            throw TokenEndpointFailure(error: .tokenEndpoint(status: status, error: reply?.error_description ?? error),
+                                       status: status, code: error)
         }
         guard status == 200, let access = reply?.access_token else {
-            throw OIDCError.tokenEndpoint(status: status, error: String(decoding: data.prefix(200), as: UTF8.self))
+            throw TokenEndpointFailure(error: .tokenEndpoint(status: status, error: String(decoding: data.prefix(200), as: UTF8.self)),
+                                       status: status, code: nil)
         }
         let expiresAt = reply?.expires_in.map { Int((Date().timeIntervalSince1970 + $0) * 1000) }
         // Authelia rotates refresh tokens; keep the old one only if it didn't send a new one.

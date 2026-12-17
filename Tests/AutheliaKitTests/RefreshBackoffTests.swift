@@ -1,7 +1,8 @@
-// A refresh the server keeps turning down without saying invalid_grant (like
-// Authelia's "server_error" for a dead token on 30 Nov 2026) mustn't be tried
-// again on every request: the session waits between tries and signs out after
-// three refusals. Not reaching Authelia only waits.
+// A failed refresh mustn't be tried again on every request (Authelia's
+// "server_error" every time from 30 Nov 2026): the session waits between tries.
+// It signs out only when the server clearly says the sign-in isn't valid. A
+// server error, however often, only waits (signed out by a database fault on
+// 17 Dec 2026), and so does anything that isn't Authelia's JSON.
 
 import Foundation
 import Testing
@@ -27,7 +28,7 @@ import Testing
 
     var expired: TokenSet { TokenSet(accessToken: "old", refreshToken: "r0", expiresAt: 0) }
 
-    @Test func aServerErrorWaitsThenSignsOutAfterThree() async throws {
+    @Test func aServerErrorOnlyWaits() async throws {
         let store = InMemoryTokenStore(expired)
         let clock = Clock(start)
         let auth = session(answering: 500, #"{"error":"server_error","error_description":"error revoking oauth2 access token session"}"#,
@@ -38,7 +39,6 @@ import Testing
         // Asking again straight away fails without reaching Authelia.
         for _ in 0..<5 { await #expect(throws: OIDCError.self) { try await auth.accessToken() } }
         #expect(RefusingAuthelia.tokenRequests == 1)
-        #expect(try store.load() != nil)
 
         clock.now = start.addingTimeInterval(16)
         await #expect(throws: OIDCError.self) { try await auth.accessToken() }
@@ -48,12 +48,120 @@ import Testing
         await #expect(throws: OIDCError.self) { try await auth.accessToken() }
         #expect(RefusingAuthelia.tokenRequests == 2)
 
+        // A third server error still doesn't sign out, and the wait doubles again (60 s).
+        clock.now = start.addingTimeInterval(47)
+        await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+        #expect(RefusingAuthelia.tokenRequests == 3)
+        clock.now = start.addingTimeInterval(100)
+        await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+        #expect(RefusingAuthelia.tokenRequests == 3)
+
+        for n in 4...6 {
+            clock.now = clock.now.addingTimeInterval(RefreshBackoff.longestWait + 1)
+            await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+            #expect(RefusingAuthelia.tokenRequests == n)
+        }
+        #expect(try store.load()?.refreshToken == "r0")
+        #expect(try await auth.isSignedIn)
+    }
+
+    @Test func aClearRefusalWaitsThenSignsOutAfterThree() async throws {
+        let store = InMemoryTokenStore(expired)
+        let clock = Clock(start)
+        let auth = session(answering: 401, #"{"error":"invalid_client","error_description":"Client authentication failed."}"#,
+                           clock: clock, store: store)
+
+        await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+        #expect(RefusingAuthelia.tokenRequests == 1)
+        for _ in 0..<3 { await #expect(throws: OIDCError.self) { try await auth.accessToken() } }
+        #expect(RefusingAuthelia.tokenRequests == 1)
+        #expect(try store.load() != nil)
+
+        clock.now = start.addingTimeInterval(16)
+        await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+        #expect(RefusingAuthelia.tokenRequests == 2)
+
         // The third refusal signs out, so the app asks to sign in again.
         clock.now = start.addingTimeInterval(47)
         #expect(try await auth.accessToken() == nil)
         #expect(RefusingAuthelia.tokenRequests == 3)
         #expect(try store.load() == nil)
         #expect(try await auth.isSignedIn == false)
+    }
+
+    @Test func invalidGrantSignsOutAtOnce() async throws {
+        let store = InMemoryTokenStore(expired)
+        let clock = Clock(start)
+        let auth = session(answering: 400, #"{"error":"invalid_grant","error_description":"Token revoked"}"#,
+                           clock: clock, store: store)
+        #expect(try await auth.accessToken() == nil)
+        #expect(RefusingAuthelia.tokenRequests == 1)
+        #expect(try store.load() == nil)
+        #expect(try await auth.isSignedIn == false)
+    }
+
+    /// Answers that aren't Authelia's: a Wi-Fi sign-in page (on a plane, in a
+    /// hotel), a proxy's error page, or JSON with no tokens and no error.
+    static let notAutheliasAnswers: [(Int, String)] = [
+        (200, "<html><title>Welcome aboard</title><form action=\"/login\"></form></html>"),
+        (302, "<html><a href=\"http://portal.example/login\">Moved</a></html>"),
+        (511, "<html><title>Network Authentication Required</title></html>"),
+        (400, "<html><title>400 Bad Request</title></html>"),
+        (401, "<html>Please sign in to the Wi-Fi</html>"),
+        (200, "{}"),
+    ]
+
+    @Test(arguments: notAutheliasAnswers)
+    func anAnswerThatIsntAutheliasOnlyWaits(status: Int, body: String) async throws {
+        let store = InMemoryTokenStore(expired)
+        let clock = Clock(start)
+        let auth = session(answering: status, body, clock: clock, store: store)
+        for n in 1...5 {
+            await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+            #expect(RefusingAuthelia.tokenRequests == n)
+            // Straight away again: no request.
+            await #expect(throws: OIDCError.self) { try await auth.accessToken() }
+            #expect(RefusingAuthelia.tokenRequests == n)
+            clock.now = clock.now.addingTimeInterval(RefreshBackoff.longestWait + 1)
+        }
+        #expect(try store.load()?.refreshToken == "r0")
+        #expect(try await auth.isSignedIn)
+    }
+
+    @Test func whatCountsAsARefusal() {
+        func refusal(_ status: Int, _ error: String) -> Bool {
+            RefreshBackoff.isRefusal(OIDCError.tokenEndpoint(status: status, error: error))
+        }
+        #expect(refusal(401, "invalid_client: Client authentication failed."))
+        #expect(refusal(400, "invalid_client"))
+        #expect(refusal(400, "unauthorized_client: The client is not allowed to use this grant."))
+        #expect(refusal(400, "invalid_request: The request is missing a parameter."))
+        #expect(refusal(400, "unsupported_grant_type"))
+        #expect(refusal(400, "invalid_scope: bad scope"))
+
+        #expect(!refusal(500, "server_error: error revoking oauth2 access token session"))
+        #expect(!refusal(400, "server_error: something went wrong"))
+        #expect(!refusal(503, "temporarily_unavailable"))
+        #expect(!refusal(400, "temporarily_unavailable: try later"))
+        #expect(!refusal(500, "invalid_client"))
+        #expect(!refusal(403, "invalid_client"))
+        #expect(!refusal(400, "<html>Bad Request</html>"))
+        #expect(!refusal(401, ""))
+        #expect(!refusal(200, "<html>Wi-Fi</html>"))
+        #expect(!refusal(511, "<html>Network Authentication Required</html>"))
+        #expect(!refusal(0, ""))
+        #expect(!refusal(429, ""))
+        #expect(!RefreshBackoff.isRefusal(OIDCError.invalidGrant("Token revoked")))
+        #expect(!RefreshBackoff.isRefusal(URLError(.notConnectedToInternet)))
+    }
+
+    @Test func aServerErrorKeepsItsCodeInTheMessage() async throws {
+        let clock = Clock(start)
+        let store = InMemoryTokenStore(expired)
+        let auth = session(answering: 500, #"{"error":"server_error","error_description":"boom"}"#, clock: clock, store: store)
+        await #expect(throws: OIDCError.tokenEndpoint(status: 500, error: "server_error: boom")) {
+            try await auth.accessToken()
+        }
     }
 
     @Test func notReachingAutheliaOnlyWaits() async throws {

@@ -189,7 +189,8 @@ public actor OIDCClient {
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
         if let error = reply?.error {
             if error == "invalid_grant" { throw OIDCError.invalidGrant(reply?.error_description ?? error) }
-            throw OIDCError.tokenEndpoint(status: status, error: reply?.error_description ?? error)
+            // "code: description", so RefreshBackoff can tell a refusal from a server fault.
+            throw OIDCError.tokenEndpoint(status: status, error: reply?.error_description.map { "\(error): \($0)" } ?? error)
         }
         guard status == 200, let access = reply?.access_token else {
             throw OIDCError.tokenEndpoint(status: status, error: String(decoding: data.prefix(200), as: UTF8.self))

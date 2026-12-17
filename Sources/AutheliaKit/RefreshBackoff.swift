@@ -1,17 +1,27 @@
 // What AuthSession does after a refresh fails for a reason other than
 // invalid_grant.
 //
-// Authelia can answer a refresh with another error even though the refresh
-// token is dead. From 30 Nov 2026 a phone got "server_error: error revoking
-// oauth2 access token session" every time. The app took that as a blip, kept
+// From 30 Nov 2026 a phone got "server_error: error revoking oauth2 access
+// token session" every time it refreshed. The app took that as a blip, kept
 // the token and asked again on every request, every couple of seconds, until
-// Authelia rate-limited the phone's address for 45 minutes.
+// Authelia rate-limited the phone's address for 45 minutes. So after any
+// failed refresh the session waits before asking again (15 s, doubling, at
+// most 10 min), and requests fail straight away meanwhile.
 //
-// So after a failed refresh the session waits before asking again (15 s,
-// doubling, at most 10 min), and requests fail straight away meanwhile. After
-// three refusals in a row (the server answered, but not with tokens) it signs
-// out, so the app asks the person to sign in again. Being offline, a 429 or a
-// 502–504 (Authelia restarting) only backs off: signing in again wouldn't help.
+// Until 1.3.2 it also signed out after three failures that weren't being
+// offline, a 429 or a 502 to 504. That signed people out whenever Authelia's
+// database had a bad moment and answered 500 server_error, even though their
+// sign-in was still good (17 Dec 2026). Now only a clear "this sign-in isn't
+// valid" counts: a 400 or 401 whose JSON names one of the OAuth codes below.
+// After three of those it signs out, so the app asks the person to sign in
+// again. Everything else only waits: any 5xx, server_error or
+// temporarily_unavailable, a 429, being offline, or an answer that isn't
+// Authelia's JSON at all (a hotel or plane Wi-Fi sign-in page, whatever its
+// status). Signing in again wouldn't help with any of those.
+//
+// The cost: if Authelia ever again answers server_error for a token that is
+// really dead, the app keeps waiting (asking every 10 minutes) instead of
+// asking the person to sign in. Signing out by hand fixes that.
 
 import Foundation
 
@@ -42,10 +52,21 @@ struct RefreshBackoff: Sendable {
 
     mutating func reset() { self = RefreshBackoff() }
 
-    /// The token endpoint answered and turned the refresh down, rather than
-    /// being unreachable, rate limiting or restarting.
+    /// OAuth error codes (RFC 6749 5.2) that mean the sign-in or the client
+    /// isn't accepted any more, so retrying won't help. invalid_grant isn't
+    /// here: OIDCClient throws it as OIDCError.invalidGrant, which signs out
+    /// straight away (AuthSession).
+    static let refusalCodes: Set<String> = [
+        "invalid_request", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+    ]
+
+    /// The token endpoint itself turned the refresh down: a 400 or 401 whose
+    /// JSON error is one of `refusalCodes`. OIDCClient words a JSON error as
+    /// "code" or "code: description"; any other body arrives as its own text.
     static func isRefusal(_ error: any Error) -> Bool {
-        guard let error = error as? OIDCError, case .tokenEndpoint(let status, _) = error else { return false }
-        return !(status == 0 || status == 429 || (502...504).contains(status))
+        guard let error = error as? OIDCError, case .tokenEndpoint(let status, let message) = error,
+              status == 400 || status == 401 else { return false }
+        let code = message.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        return refusalCodes.contains(String(code))
     }
 }

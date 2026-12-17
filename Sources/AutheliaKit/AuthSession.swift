@@ -11,7 +11,8 @@
 // If a refresh is refused, the tokens are dropped and accessToken() answers
 // nil; the app's API client turns that into its own "signed out" error, keeps
 // local data, and asks the person to sign in again. A refresh that fails some
-// other way backs off first (RefreshBackoff).
+// other way backs off (RefreshBackoff), and signs out only if the server keeps
+// saying the sign-in isn't valid: a server error never signs anyone out.
 //
 // An app and its extensions (share sheet, widgets, notification service) can
 // use the same stored tokens through a shared Keychain group, so another
@@ -146,7 +147,7 @@ public actor AuthSession: TokenProvider {
             if signOuts != started { return nil }
         } catch {
             // Not invalid_grant (that ends in nil): wait before asking again,
-            // and sign out after a few refusals (see RefreshBackoff).
+            // and sign out only after a few clear refusals (see RefreshBackoff).
             if backoff.failed(error, at: now()) {
                 try signOut()
                 return nil
